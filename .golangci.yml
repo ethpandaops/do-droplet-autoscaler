@@ -1,0 +1,57 @@
+version: "2"
+
+linters:
+  default: none
+  enable:
+    - bodyclose
+    - copyloopvar
+    - errcheck
+    - errorlint
+    - gocritic
+    - gosec
+    - govet
+    - ineffassign
+    - intrange
+    - misspell
+    - modernize
+    - nilerr
+    - nolintlint
+    - perfsprint
+    - revive
+    - staticcheck
+    - unconvert
+    - unparam
+    - unused
+    - usestdlibvars
+    - wastedassign
+    - whitespace
+  settings:
+    gosec:
+      excludes:
+        - G115
+        - G404
+    revive:
+      rules:
+        - name: exported
+          disabled: true
+    nolintlint:
+      require-specific: true
+  exclusions:
+    paths:
+      - internal/protos
+    rules:
+      - path: _test\.go$
+        linters:
+          - gosec
+    presets:
+      - common-false-positives
+      - std-error-handling
+
+formatters:
+  enable:
+    - gofumpt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/ethpandaops/do-droplet-autoscaler

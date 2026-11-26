@@ -1,0 +1,30 @@
+cluster_id: 3f1c2a9e-5b7d-4e0a-9c8f-1d2e3f4a5b6c
+name_prefix: demo
+region: nyc3
+vpc_uuid: 00000000-0000-4000-8000-000000000000
+image: "123456789"
+ssh_keys:
+  - "aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99"
+tags:
+  - k8s-node:demo
+user_data: |
+  {"pool": {{ json .Pool.Name }}, "labels": {{ json .Pool.Labels }}, "taints": {{ json .Pool.Taints }}, "token": {{ file "/etc/join/token" | json }}}
+pools:
+  - name: general
+    size: s-4vcpu-8gb
+    min_nodes: 1
+    max_nodes: 10
+    labels:
+      example.com/pool: general
+  - name: highmem
+    size: m-8vcpu-64gb
+    min_nodes: 0
+    max_nodes: 5
+    labels:
+      example.com/pool: highmem
+    taints:
+      - key: example.com/highmem
+        value: "true"
+        effect: NoSchedule
+    reserved:
+      memory: 2Gi
