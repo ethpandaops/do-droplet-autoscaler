@@ -33,7 +33,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
-	"k8s.io/utils/ptr"
 
 	"github.com/ethpandaops/do-droplet-autoscaler/internal/config"
 	"github.com/ethpandaops/do-droplet-autoscaler/internal/fakedo"
@@ -314,7 +313,7 @@ func (e *env) deploy(ctx context.Context, t *testing.T, name string, replicas in
 				Spec: corev1.PodSpec{
 					NodeSelector:                  map[string]string{poolLabel: pool},
 					Tolerations:                   tolerations,
-					TerminationGracePeriodSeconds: ptr.To[int64](0),
+					TerminationGracePeriodSeconds: new(int64(0)),
 					Containers:                    []corev1.Container{{Name: name, Image: "example.invalid/" + name, Resources: corev1.ResourceRequirements{Requests: requests, Limits: limitsFor(requests)}}},
 				},
 			},
