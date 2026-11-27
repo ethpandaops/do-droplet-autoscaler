@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"fmt"
 	"maps"
 
 	"github.com/digitalocean/godo"
@@ -26,17 +25,21 @@ func (p *Provider) NodeGroupTemplateNodeInfo(ctx context.Context, req *protos.No
 	if err != nil {
 		return nil, err
 	}
-	node, err := templateNode(p.cfg, pool, size).Marshal()
+	node, err := templateNode(p.cfg, pool, size)
+	if err != nil {
+		return nil, err
+	}
+	b, err := node.Marshal()
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
-	return &protos.NodeGroupTemplateNodeInfoResponse{NodeBytes: node}, nil
+	return &protos.NodeGroupTemplateNodeInfoResponse{NodeBytes: b}, nil
 }
 
 func (p *Provider) size(ctx context.Context, slug string) (godo.Size, error) {
-	p.mutate.Lock()
-	defer p.mutate.Unlock()
+	p.sizesMu.Lock()
+	defer p.sizesMu.Unlock()
 
 	if p.sizes == nil {
 		sizes, err := listAll(ctx, p.do.Sizes.List)
@@ -49,15 +52,17 @@ func (p *Provider) size(ctx context.Context, slug string) (godo.Size, error) {
 		}
 	}
 	size, ok := p.sizes[slug]
-	if !ok {
+	switch {
+	case !ok:
 		return godo.Size{}, status.Errorf(codes.NotFound, "no droplet size %q", slug)
+	case size.GPUInfo != nil:
+		return godo.Size{}, status.Errorf(codes.FailedPrecondition, "size %q is a GPU size; DigitalOcean does not list GPU Droplets by tag", slug)
 	}
 
 	return size, nil
 }
 
-func templateNode(cfg *config.Config, pool *config.Pool, size godo.Size) *corev1.Node {
-	name := fmt.Sprintf("%s-%s-template", cfg.NamePrefix, pool.Name)
+func templateNode(cfg *config.Config, pool *config.Pool, size godo.Size) (*corev1.Node, error) {
 	capacity := corev1.ResourceList{
 		corev1.ResourceCPU:              *resource.NewQuantity(int64(size.Vcpus), resource.DecimalSI),
 		corev1.ResourceMemory:           *resource.NewQuantity(int64(size.Memory)<<20, resource.BinarySI),
@@ -66,14 +71,16 @@ func templateNode(cfg *config.Config, pool *config.Pool, size godo.Size) *corev1
 	}
 	maps.Copy(capacity, pool.ExtendedResources)
 	allocatable := capacity.DeepCopy()
-	for resourceName, reserved := range pool.Reserved {
-		left := allocatable[resourceName]
+	for name, reserved := range pool.Reserved {
+		left := allocatable[name]
 		left.Sub(reserved)
-		allocatable[resourceName] = left
+		if left.Sign() < 0 {
+			return nil, status.Errorf(codes.FailedPrecondition, "pool %s reserves more %s than size %s has", pool.Name, name, size.Slug)
+		}
+		allocatable[name] = left
 	}
 
 	nodeLabels := map[string]string{
-		corev1.LabelHostname:           name,
 		corev1.LabelOSStable:           "linux",
 		corev1.LabelArchStable:         "amd64",
 		corev1.LabelInstanceTypeStable: size.Slug,
@@ -82,12 +89,12 @@ func templateNode(cfg *config.Config, pool *config.Pool, size godo.Size) *corev1
 	maps.Copy(nodeLabels, pool.Labels)
 
 	return &corev1.Node{
-		Name: name, Labels: nodeLabels,
+		Name: pool.Name, Labels: nodeLabels,
 		Spec: corev1.NodeSpec{Taints: pool.Taints},
 		Status: corev1.NodeStatus{
 			Capacity:    capacity,
 			Allocatable: allocatable,
 			Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
 		},
-	}
+	}, nil
 }

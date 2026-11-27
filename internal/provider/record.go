@@ -2,6 +2,9 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -9,43 +12,67 @@ import (
 	"k8s.io/client-go/kubernetes"
 )
 
+type entry struct {
+	Pool      string    `json:"pool"`
+	Requested time.Time `json:"requested"`
+	ID        int       `json:"id,omitempty"`
+	Deleted   time.Time `json:"deleted,omitzero"`
+}
+
+type ledger map[string]entry
+
 type record struct {
 	client    kubernetes.Interface
 	namespace string
 	name      string
 }
 
-func (r record) load(ctx context.Context) (map[string]string, error) {
+func (r record) get(ctx context.Context) (*corev1.ConfigMap, ledger, error) {
 	cm, err := r.client.CoreV1().ConfigMaps(r.namespace).Get(ctx, r.name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		return map[string]string{}, nil
+		return nil, ledger{}, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	return cm.Data, nil
+	l := ledger{}
+	for name, value := range cm.Data {
+		var e entry
+		if err := json.Unmarshal([]byte(value), &e); err != nil {
+			return nil, nil, fmt.Errorf("record entry %s: %w", name, err)
+		}
+		l[name] = e
+	}
+
+	return cm, l, nil
 }
 
-func (r record) update(ctx context.Context, change func(map[string]string)) error {
-	configMaps := r.client.CoreV1().ConfigMaps(r.namespace)
-	cm, err := configMaps.Get(ctx, r.name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		cm = &corev1.ConfigMap{Name: r.name, Namespace: r.namespace, Data: map[string]string{}}
-		change(cm.Data)
-		_, err = configMaps.Create(ctx, cm, metav1.CreateOptions{})
-
-		return err
-	}
+func (r record) update(ctx context.Context, change func(ledger) error) error {
+	cm, l, err := r.get(ctx)
 	if err != nil {
 		return err
 	}
-
-	if cm.Data == nil {
-		cm.Data = map[string]string{}
+	if err := change(l); err != nil {
+		return err
 	}
-	change(cm.Data)
-	_, err = configMaps.Update(ctx, cm, metav1.UpdateOptions{})
+
+	data := map[string]string{}
+	for name, e := range l {
+		value, err := json.Marshal(e)
+		if err != nil {
+			return err
+		}
+		data[name] = string(value)
+	}
+
+	configMaps := r.client.CoreV1().ConfigMaps(r.namespace)
+	if cm == nil {
+		_, err = configMaps.Create(ctx, &corev1.ConfigMap{Name: r.name, Namespace: r.namespace, Data: data}, metav1.CreateOptions{})
+	} else {
+		cm.Data = data
+		_, err = configMaps.Update(ctx, cm, metav1.UpdateOptions{})
+	}
 
 	return err
 }

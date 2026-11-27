@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -59,7 +60,7 @@ func Load(path string) (*Config, error) {
 		JoinTimeout:          metav1.Duration{Duration: 15 * time.Minute},
 		MaxDeletesPerHour:    20,
 		RefreshInterval:      metav1.Duration{Duration: 30 * time.Second},
-		APIRequestsPerMinute: 60,
+		APIRequestsPerMinute: 120,
 	}
 	if err := yaml.UnmarshalStrict(raw, &cfg); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
@@ -102,7 +103,7 @@ func (c *Config) validate() error {
 	check(c.JoinTimeout.Duration > 0, "join_timeout must be positive")
 	check(c.MaxDeletesPerHour > 0, "max_deletes_per_hour must be positive")
 	check(c.RefreshInterval.Duration > 0, "refresh_interval must be positive")
-	check(c.APIRequestsPerMinute > 0, "api_requests_per_minute must be positive")
+	check(c.APIRequestsPerMinute > 0 && c.APIRequestsPerMinute <= 240, "api_requests_per_minute must be 1 to 240, under DigitalOcean's 250")
 	check(len(c.Pools) > 0, "at least one pool is required")
 
 	seen := map[string]bool{}
@@ -116,6 +117,12 @@ func (c *Config) validate() error {
 		for _, t := range p.Taints {
 			check(t.Key != "" && (t.Effect == corev1.TaintEffectNoSchedule || t.Effect == corev1.TaintEffectPreferNoSchedule || t.Effect == corev1.TaintEffectNoExecute),
 				"pool %q: taint %q needs a key and an effect of NoSchedule, PreferNoSchedule or NoExecute", p.Name, t.Key)
+		}
+		for name := range p.ExtendedResources {
+			check(strings.Contains(string(name), "/") && !strings.Contains(string(name), "kubernetes.io/"), "pool %q: extended resource %q must be a domain-qualified name outside kubernetes.io", p.Name, name)
+		}
+		for name, q := range p.Reserved {
+			check(q.Sign() >= 0, "pool %q: reserved %s must not be negative", p.Name, name)
 		}
 		seen[p.Name] = true
 	}

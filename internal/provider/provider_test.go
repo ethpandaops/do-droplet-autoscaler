@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http/httptest"
@@ -31,12 +32,19 @@ import (
 	"github.com/ethpandaops/do-droplet-autoscaler/internal/protos"
 )
 
+const (
+	owner      = "do-droplet-autoscaler:c1"
+	workersTag = "do-droplet-autoscaler-pool:workers"
+)
+
 type harness struct {
-	p     *Provider
-	do    *fakedo.Server
-	kube  *fake.Clientset
-	nodes cache.Indexer
-	clock time.Time
+	p      *Provider
+	cfg    *config.Config
+	do     *fakedo.Server
+	client *godo.Client
+	kube   *fake.Clientset
+	nodes  cache.Indexer
+	clock  time.Time
 }
 
 func testConfig() *config.Config {
@@ -51,10 +59,11 @@ func testConfig() *config.Config {
 		JoinTimeout:          metav1.Duration{Duration: 15 * time.Minute},
 		MaxDeletesPerHour:    20,
 		RefreshInterval:      metav1.Duration{Duration: 30 * time.Second},
-		APIRequestsPerMinute: 6000,
+		APIRequestsPerMinute: 120,
 		Pools: []config.Pool{
-			{Name: "workers", Size: "s-2vcpu-4gb", MinNodes: 0, MaxNodes: 12, Image: "12345", Labels: map[string]string{"example.com/pool": "workers"}},
+			{Name: "workers", Size: "s-2vcpu-4gb", MaxNodes: 12, Image: "12345", Labels: map[string]string{"example.com/pool": "workers"}},
 			{Name: "big", Size: "m-2vcpu-16gb", MaxNodes: 3, Image: "custom-slug"},
+			{Name: "gpu", Size: "gpu-1x", MaxNodes: 1, Image: "12345"},
 		},
 	}
 }
@@ -64,6 +73,7 @@ func newHarness(t *testing.T, cfg *config.Config) *harness {
 	do := fakedo.New(
 		godo.Size{Slug: "s-2vcpu-4gb", Vcpus: 2, Memory: 4096, Disk: 80},
 		godo.Size{Slug: "m-2vcpu-16gb", Vcpus: 2, Memory: 16384, Disk: 50},
+		godo.Size{Slug: "gpu-1x", Vcpus: 8, Memory: 65536, Disk: 200, GPUInfo: &godo.GPUInfo{Count: 1}},
 	)
 	server := httptest.NewServer(do)
 	t.Cleanup(server.Close)
@@ -74,14 +84,28 @@ func newHarness(t *testing.T, cfg *config.Config) *harness {
 		t.Fatal(err)
 	}
 
-	h := &harness{do: do, kube: fake.NewClientset(), nodes: cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}), clock: time.Now()}
-	h.p, err = New(cfg, client, h.kube, corev1listers.NewNodeLister(h.nodes), "kube-system", "record", prometheus.NewRegistry(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h := &harness{cfg: cfg, do: do, client: client, kube: fake.NewClientset(), nodes: cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}), clock: time.Now()}
+	h.restart(t)
+
+	return h
+}
+
+func (h *harness) restart(t *testing.T) {
+	t.Helper()
+	var err error
+	h.p, err = New(h.cfg, h.client, h.kube, corev1listers.NewNodeLister(h.nodes), "kube-system", "record", prometheus.NewRegistry(), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	h.p.now = func() time.Time { return h.clock }
+	h.refresh(t)
+}
 
-	return h
+func (h *harness) refresh(t *testing.T) {
+	t.Helper()
+	if err := h.p.refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func (h *harness) scaleUp(t *testing.T, pool string, delta int) []godo.Droplet {
@@ -105,23 +129,37 @@ func (h *harness) join(t *testing.T, droplets ...godo.Droplet) {
 	}
 }
 
-func (h *harness) deleteNodes(droplets ...godo.Droplet) error {
-	req := &protos.NodeGroupDeleteNodesRequest{Id: "workers"}
-	for _, d := range droplets {
-		req.Nodes = append(req.Nodes, &protos.ExternalGrpcNode{ProviderID: ProviderID(d.ID), Name: d.Name})
+func node(d godo.Droplet, synthetic bool) *protos.ExternalGrpcNode {
+	n := &protos.ExternalGrpcNode{ProviderID: ProviderID(d.ID), Name: d.Name}
+	if synthetic {
+		n.Name = ProviderID(d.ID)
+		n.Annotations = map[string]string{fakeNodeReason: "unregistered"}
 	}
-	_, err := h.p.NodeGroupDeleteNodes(context.Background(), req)
 
+	return n
+}
+
+func (h *harness) delete(nodes ...*protos.ExternalGrpcNode) error {
+	_, err := h.p.NodeGroupDeleteNodes(context.Background(), &protos.NodeGroupDeleteNodesRequest{Id: "workers", Nodes: nodes})
 	return err
+}
+
+func (h *harness) deleteNodes(droplets ...godo.Droplet) error {
+	var nodes []*protos.ExternalGrpcNode
+	for _, d := range droplets {
+		nodes = append(nodes, node(d, false))
+	}
+
+	return h.delete(nodes...)
 }
 
 func (h *harness) exists(id int) bool {
 	return slices.ContainsFunc(h.do.Droplets(), func(d godo.Droplet) bool { return d.ID == id })
 }
 
-func (h *harness) targetSize(t *testing.T, pool string) int32 {
+func (h *harness) targetSize(t *testing.T) int32 {
 	t.Helper()
-	res, err := h.p.NodeGroupTargetSize(context.Background(), &protos.NodeGroupTargetSizeRequest{Id: pool})
+	res, err := h.p.NodeGroupTargetSize(context.Background(), &protos.NodeGroupTargetSizeRequest{Id: "workers"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +167,32 @@ func (h *harness) targetSize(t *testing.T, pool string) int32 {
 	return res.GetTargetSize()
 }
 
-func TestScaleUpCreatesTaggedRecordedDropletsInBatches(t *testing.T) {
+func (h *harness) ledger(t *testing.T) ledger {
+	t.Helper()
+	_, l, err := h.p.record.get(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return l
+}
+
+func (h *harness) suspects(pool, reason string) float64 {
+	return testutil.ToFloat64(h.p.metrics.suspects.WithLabelValues(pool, reason))
+}
+
+func (h *harness) refused(reason string) float64 {
+	return testutil.ToFloat64(h.p.metrics.refused.WithLabelValues("workers", reason))
+}
+
+func wantCode(t *testing.T, err error, code codes.Code, contains string) {
+	t.Helper()
+	if status.Code(err) != code || !strings.Contains(fmt.Sprint(err), contains) {
+		t.Fatalf("err = %v, want %s mentioning %q", err, code, contains)
+	}
+}
+
+func TestScaleUpCreatesTaggedBoundDropletsInBatches(t *testing.T) {
 	h := newHarness(t, testConfig())
 
 	created := h.scaleUp(t, "workers", 12)
@@ -140,11 +203,8 @@ func TestScaleUpCreatesTaggedRecordedDropletsInBatches(t *testing.T) {
 	if len(created) != 12 {
 		t.Fatalf("created %d droplets, want 12", len(created))
 	}
-	cm, err := h.kube.CoreV1().ConfigMaps("kube-system").Get(context.Background(), "record", metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantTags := []string{"do-droplet-autoscaler:c1", "do-droplet-autoscaler-pool:workers", "team:example"}
+	led := h.ledger(t)
+	wantTags := []string{owner, workersTag, "team:example"}
 	for _, d := range created {
 		if !strings.HasPrefix(d.Name, "demo-workers-") || len(d.Name) != len("demo-workers-")+8 {
 			t.Errorf("name %q does not follow <prefix>-<pool>-<8 hex>", d.Name)
@@ -155,99 +215,134 @@ func TestScaleUpCreatesTaggedRecordedDropletsInBatches(t *testing.T) {
 		if got, want := h.do.UserData(d.ID), `{"pool":"workers","labels":{"example.com/pool":"workers"},"region":"zz1"}`; got != want {
 			t.Errorf("user data = %s, want %s", got, want)
 		}
-		if cm.Data[d.Name] == "" {
-			t.Errorf("droplet %s missing from the creation record", d.Name)
+		if e := led[d.Name]; e.ID != d.ID || e.Pool != "workers" {
+			t.Errorf("record entry for %s = %+v, want bound to id %d", d.Name, e, d.ID)
 		}
 	}
-	if got := h.targetSize(t, "workers"); got != 12 {
+	if got := h.targetSize(t); got != 12 {
 		t.Fatalf("target size = %d, want 12", got)
 	}
 
-	_, err = h.p.NodeGroupIncreaseSize(context.Background(), &protos.NodeGroupIncreaseSizeRequest{Id: "workers", Delta: 1})
-	if status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("increase beyond max_nodes: err = %v, want InvalidArgument", err)
-	}
+	_, err := h.p.NodeGroupIncreaseSize(context.Background(), &protos.NodeGroupIncreaseSizeRequest{Id: "workers", Delta: 1})
+	wantCode(t, err, codes.InvalidArgument, "max_nodes")
 
 	if big := h.scaleUp(t, "big", 1); big[0].Image.Slug != "custom-slug" {
 		t.Fatalf("image = %+v, want slug custom-slug", big[0].Image)
 	}
 }
 
-func TestScaleUpCreatesNothingWhenTheRecordCannotBeWritten(t *testing.T) {
+func TestScaleUpRefusesWithoutFreshStateOrRecord(t *testing.T) {
 	h := newHarness(t, testConfig())
+	increase := func() error {
+		_, err := h.p.NodeGroupIncreaseSize(context.Background(), &protos.NodeGroupIncreaseSizeRequest{Id: "workers", Delta: 2})
+		return err
+	}
+
+	h.clock = h.clock.Add(2 * time.Minute)
+	wantCode(t, increase(), codes.Unavailable, "stale")
+
+	h.refresh(t)
 	h.kube.PrependReactor("*", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("apiserver unavailable")
 	})
+	wantCode(t, increase(), codes.Unavailable, "record")
 
-	_, err := h.p.NodeGroupIncreaseSize(context.Background(), &protos.NodeGroupIncreaseSizeRequest{Id: "workers", Delta: 2})
+	_, err := h.p.NodeGroupIncreaseSize(context.Background(), &protos.NodeGroupIncreaseSizeRequest{Id: "gpu", Delta: 1})
+	wantCode(t, err, codes.FailedPrecondition, "GPU")
 
-	if err == nil || len(h.do.Droplets()) != 0 {
-		t.Fatalf("err = %v, droplets = %d; want an error and no droplets", err, len(h.do.Droplets()))
+	if n := len(h.do.Droplets()); n != 0 {
+		t.Fatalf("created %d droplets", n)
 	}
+}
+
+func TestAmbiguousCreateLeavesAReportedUndeletableDroplet(t *testing.T) {
+	h := newHarness(t, testConfig())
+	h.do.Fail("POST /v2/droplets", true)
+
+	_, err := h.p.NodeGroupIncreaseSize(context.Background(), &protos.NodeGroupIncreaseSizeRequest{Id: "workers", Delta: 1})
+	if err == nil {
+		t.Fatal("increase succeeded although the create response was lost")
+	}
+	orphan := h.do.Droplets()[0]
+	h.do.Heal("POST /v2/droplets")
+	h.join(t, orphan)
+	h.clock = h.clock.Add(time.Hour)
+	h.refresh(t)
+
+	if got := h.targetSize(t); got != 0 {
+		t.Fatalf("target size = %d, want 0: an unbound droplet is not managed", got)
+	}
+	if got := h.suspects("workers", "unbound"); got != 1 {
+		t.Fatalf("suspect_droplets{unbound} = %v, want 1", got)
+	}
+	wantCode(t, h.deleteNodes(orphan), codes.FailedPrecondition, "unbound")
+	if _, ok := h.ledger(t)[orphan.Name]; !ok {
+		t.Fatal("pending entry of a listed droplet was pruned")
+	}
+
+	_, err = h.p.NodeGroupIncreaseSize(context.Background(), &protos.NodeGroupIncreaseSizeRequest{Id: "workers", Delta: 12})
+	wantCode(t, err, codes.InvalidArgument, "1 pending")
 }
 
 func TestDeleteRefusesDropletsItDidNotCreate(t *testing.T) {
 	h := newHarness(t, testConfig())
-	legit := h.scaleUp(t, "workers", 2)
-	h.join(t, legit[0])
-	owner, pool := "do-droplet-autoscaler:c1", "do-droplet-autoscaler-pool:workers"
+	legit := h.scaleUp(t, "workers", 3)
+	h.join(t, legit[0], legit[2])
 
+	foreign := func(name string, tags ...string) godo.Droplet {
+		d := h.do.Add(godo.Droplet{Name: name, Tags: tags})
+		h.join(t, d)
+		return d
+	}
 	cases := []struct {
-		name    string
-		droplet godo.Droplet
-		reason  string
+		name   string
+		node   *protos.ExternalGrpcNode
+		reason string
 	}{
-		{"no ownership tag", h.do.Add(godo.Droplet{Name: "demo-workers-0000beef", Tags: []string{pool}}), "owner_tag"},
-		{"another cluster", h.do.Add(godo.Droplet{Name: "demo-workers-0000c0de", Tags: []string{"do-droplet-autoscaler:c2", pool}}), "owner_tag"},
-		{"another pool", h.do.Add(godo.Droplet{Name: "demo-big-0000f00d", Tags: []string{owner, "do-droplet-autoscaler-pool:big"}}), "pool_tag"},
-		{"foreign name", h.do.Add(godo.Droplet{Name: "bootnode-1", Tags: []string{owner, pool}}), "name"},
-		{"name without the random suffix", h.do.Add(godo.Droplet{Name: "demo-workers-beef", Tags: []string{owner, pool}}), "name"},
-		{"not in the creation record", h.do.Add(godo.Droplet{Name: "demo-workers-0badf00d", Tags: []string{owner, pool}}), "unrecorded"},
-		{"never joined", legit[1], "unregistered"},
+		{"no ownership tag", node(foreign("demo-workers-0000beef", workersTag), false), "owner_tag"},
+		{"another cluster", node(foreign("demo-workers-0000c0de", "do-droplet-autoscaler:c2", workersTag), false), "owner_tag"},
+		{"another pool", node(foreign("demo-big-0000f00d", owner, "do-droplet-autoscaler-pool:big"), false), "pool_tag"},
+		{"foreign name", node(foreign("bootnode-1", owner, workersTag), false), "name"},
+		{"name without the random suffix", node(foreign("demo-workers-beef", owner, workersTag), false), "name"},
+		{"not in the creation record", node(foreign("demo-workers-0badf00d", owner, workersTag), false), "unrecorded"},
+		{"same name as one it created", node(h.do.Add(godo.Droplet{Name: legit[0].Name, Tags: []string{owner, workersTag}}), false), "unbound"},
+		{"no node registered", node(legit[1], false), "node_mismatch"},
+		{"another node's name", &protos.ExternalGrpcNode{ProviderID: ProviderID(legit[0].ID), Name: legit[2].Name}, "node_mismatch"},
+		{"never joined, cleanup not allowed", node(legit[1], true), "unregistered"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.reason != "unregistered" {
-				h.join(t, tc.droplet)
-			}
-
-			err := h.deleteNodes(tc.droplet)
-
-			if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), tc.reason) {
-				t.Fatalf("err = %v, want FailedPrecondition naming %s", err, tc.reason)
-			}
-			if !h.exists(tc.droplet.ID) {
+			wantCode(t, h.delete(tc.node), codes.FailedPrecondition, tc.reason)
+			if !h.exists(parseProviderID(tc.node.GetProviderID())) {
 				t.Fatal("droplet was deleted")
 			}
-			if got := testutil.ToFloat64(h.p.metrics.refused.WithLabelValues("workers", tc.reason)); got < 1 {
-				t.Fatalf("refused_deletes_total{reason=%s} = %v", tc.reason, got)
+			if h.refused(tc.reason) < 1 {
+				t.Fatalf("refused_deletes_total{reason=%s} not counted", tc.reason)
 			}
 		})
 	}
 
-	if err := h.deleteNodes(legit[0], cases[5].droplet); err == nil || !h.exists(legit[0].ID) {
+	if err := h.deleteNodes(legit[0], legit[1]); err == nil || !h.exists(legit[0].ID) {
 		t.Fatalf("mixed request: err = %v, legit droplet exists = %v; want the whole request refused", err, h.exists(legit[0].ID))
 	}
-
 	if err := h.deleteNodes(legit[0]); err != nil {
 		t.Fatal(err)
 	}
-	if h.exists(legit[0].ID) || len(h.do.Droplets()) != len(cases) {
-		t.Fatalf("want exactly droplet %d deleted, have %v", legit[0].ID, h.do.Droplets())
-	}
-	if countOf(h.do.Requests(), "DELETE /v2/droplets/{id}") != 1 {
-		t.Fatalf("delete requests = %d, want 1", countOf(h.do.Requests(), "DELETE /v2/droplets/{id}"))
+	if h.exists(legit[0].ID) || countOf(h.do.Requests(), "DELETE /v2/droplets/{id}") != 1 {
+		t.Fatalf("want exactly droplet %d deleted with one request, have %v", legit[0].ID, h.do.Droplets())
 	}
 
-	h.p.cfg.DeleteUnregistered = true
-	if err := h.deleteNodes(legit[1]); err != nil || h.exists(legit[1].ID) {
-		t.Fatalf("delete_unregistered: err = %v, exists = %v", err, h.exists(legit[1].ID))
+	h.cfg.DeleteUnregistered = true
+	wantCode(t, h.delete(node(legit[2], true)), codes.FailedPrecondition, "registered")
+	if err := h.delete(node(legit[1], true)); err != nil || h.exists(legit[1].ID) {
+		t.Fatalf("cleanup of a droplet that never joined: err = %v, exists = %v", err, h.exists(legit[1].ID))
 	}
 }
 
-func TestDeleteStopsAtTheHourlyLimit(t *testing.T) {
+func TestDeleteBudgetSurvivesRestartAndMinNodesHolds(t *testing.T) {
 	cfg := testConfig()
 	cfg.MaxDeletesPerHour = 2
+	cfg.Pools[0].MinNodes = 3
 	h := newHarness(t, cfg)
 	droplets := h.scaleUp(t, "workers", 4)
 	h.join(t, droplets...)
@@ -255,85 +350,101 @@ func TestDeleteStopsAtTheHourlyLimit(t *testing.T) {
 	if err := h.deleteNodes(droplets[0]); err != nil {
 		t.Fatal(err)
 	}
+	wantCode(t, h.deleteNodes(droplets[1]), codes.FailedPrecondition, "min_nodes")
+
+	cfg.Pools[0].MinNodes = 0
 	h.clock = h.clock.Add(30 * time.Minute)
+	h.restart(t)
 	if err := h.deleteNodes(droplets[1]); err != nil {
 		t.Fatal(err)
 	}
+	h.restart(t)
 
-	err := h.deleteNodes(droplets[2])
-	if status.Code(err) != codes.FailedPrecondition || !h.exists(droplets[2].ID) {
-		t.Fatalf("third delete within the hour: err = %v, exists = %v", err, h.exists(droplets[2].ID))
-	}
-	if got := testutil.ToFloat64(h.p.metrics.refused.WithLabelValues("workers", "rate_limit")); got != 1 {
-		t.Fatalf("refused rate_limit = %v, want 1", got)
+	gets := countOf(h.do.Requests(), "GET /v2/droplets/{id}")
+	wantCode(t, h.deleteNodes(droplets[2]), codes.FailedPrecondition, "rate_limit")
+	if !h.exists(droplets[2].ID) || countOf(h.do.Requests(), "GET /v2/droplets/{id}") != gets {
+		t.Fatal("an over-budget request reached the API")
 	}
 
 	h.clock = h.clock.Add(31 * time.Minute)
+	h.refresh(t)
 	if err := h.deleteNodes(droplets[2]); err != nil {
 		t.Fatalf("after the first delete left the window: %v", err)
 	}
 }
 
-func TestRefreshManagesOnlyItsOwnDropletsAndReportsSuspects(t *testing.T) {
+func TestRefreshTrustsTheRecordOverTheListing(t *testing.T) {
 	h := newHarness(t, testConfig())
-	if _, err := h.p.Refresh(context.Background(), &protos.RefreshRequest{}); status.Code(err) != codes.Unavailable {
-		t.Fatalf("Refresh before the first listing: err = %v, want Unavailable", err)
-	}
-
 	joined := h.scaleUp(t, "workers", 1)[0]
 	h.join(t, joined)
 	late := h.scaleUp(t, "workers", 1)[0]
-	owner, pool := "do-droplet-autoscaler:c1", "do-droplet-autoscaler-pool:workers"
-	unrecorded := h.do.Add(godo.Droplet{Name: "demo-workers-0badf00d", Tags: []string{owner, pool}})
-	h.join(t, unrecorded)
-	h.do.Add(godo.Droplet{Name: "demo-gone-00000001", Tags: []string{owner, "do-droplet-autoscaler-pool:gone"}})
-	h.do.Add(godo.Droplet{Name: "unrelated", Tags: []string{"team:example"}})
-	if err := h.p.record.update(context.Background(), func(m map[string]string) {
-		m["demo-workers-deadbeef"] = h.clock.Add(-time.Hour).Format(time.RFC3339)
-		m["demo-workers-feedf00d"] = h.clock.Format(time.RFC3339)
-	}); err != nil {
+	hidden := h.scaleUp(t, "workers", 1)[0]
+	gone := h.scaleUp(t, "workers", 1)[0]
+	h.join(t, hidden, gone)
+	h.do.Add(godo.Droplet{Name: "demo-workers-0badf00d", Tags: []string{owner, workersTag}})
+	h.do.Add(godo.Droplet{Name: "demo-old-00000001", Tags: []string{owner, "do-droplet-autoscaler-pool:old"}})
+	h.do.Hide(hidden.ID, true)
+	if _, err := h.client.Droplets.Delete(context.Background(), gone.ID); err != nil {
 		t.Fatal(err)
 	}
 	h.clock = h.clock.Add(16 * time.Minute)
-
-	if err := h.p.refresh(context.Background()); err != nil {
+	if err := h.p.record.update(context.Background(), func(l ledger) error {
+		l["demo-workers-deadbeef"] = entry{Pool: "workers", Requested: h.clock.Add(-time.Hour)}
+		l["demo-workers-feedf00d"] = entry{Pool: "workers", Requested: h.clock}
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err := h.p.Refresh(context.Background(), &protos.RefreshRequest{}); err != nil {
-		t.Fatalf("Refresh after listing: %v", err)
-	}
-	if got := h.targetSize(t, "workers"); got != 2 {
-		t.Fatalf("target size = %d, want 2 (joined and late)", got)
+	h.refresh(t)
+
+	if got := h.targetSize(t); got != 3 {
+		t.Fatalf("target size = %d, want 3: joined, late, and hidden from the listing", got)
 	}
 	for reason, want := range map[string]float64{"unregistered": 1, "unrecorded": 1} {
-		if got := testutil.ToFloat64(h.p.metrics.suspects.WithLabelValues("workers", reason)); got != want {
+		if got := h.suspects("workers", reason); got != want {
 			t.Errorf("suspect_droplets{workers,%s} = %v, want %v", reason, got, want)
 		}
 	}
-	if got := testutil.ToFloat64(h.p.metrics.suspects.WithLabelValues("gone", "unknown_pool")); got != 1 {
-		t.Errorf("suspect_droplets{gone,unknown_pool} = %v, want 1", got)
+	if got := h.suspects("old", "unknown_pool"); got != 1 {
+		t.Errorf("suspect_droplets{old,unknown_pool} = %v, want 1", got)
 	}
-
-	for _, tc := range []struct {
-		droplet godo.Droplet
-		want    string
-	}{{joined, "workers"}, {late, "workers"}, {unrecorded, ""}} {
-		res, err := h.p.NodeGroupForNode(context.Background(), &protos.NodeGroupForNodeRequest{Node: &protos.ExternalGrpcNode{ProviderID: ProviderID(tc.droplet.ID)}})
-		if err != nil || res.GetNodeGroup().GetId() != tc.want {
-			t.Errorf("NodeGroupForNode(%s) = %q, %v; want %q", tc.droplet.Name, res.GetNodeGroup().GetId(), err, tc.want)
+	led := h.ledger(t)
+	for name, kept := range map[string]bool{"demo-workers-deadbeef": false, "demo-workers-feedf00d": true, hidden.Name: true, gone.Name: false, late.Name: true} {
+		if _, ok := led[name]; ok != kept {
+			t.Errorf("record entry %s kept = %v, want %v", name, ok, kept)
 		}
 	}
 
-	recorded, err := h.p.record.load(context.Background())
-	if err != nil {
+	if err := h.kube.CoreV1().ConfigMaps("kube-system").Delete(context.Background(), "record", metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := recorded["demo-workers-deadbeef"]; ok {
-		t.Error("stale record entry was not pruned")
+	if err := h.p.refresh(context.Background()); err == nil || !strings.Contains(err.Error(), "missing") {
+		t.Fatalf("refresh with the record gone: err = %v", err)
 	}
-	if _, ok := recorded[late.Name]; !ok {
-		t.Error("record entry of a live droplet was pruned")
+}
+
+func TestRefreshListsEveryPageByOwnershipTag(t *testing.T) {
+	h := newHarness(t, testConfig())
+	for i := range 230 {
+		d := h.do.Add(godo.Droplet{Name: fmt.Sprintf("demo-workers-%08x", i), Tags: []string{owner, workersTag}})
+		h.join(t, d)
+		if err := h.p.record.update(context.Background(), func(l ledger) error {
+			l[d.Name] = entry{Pool: "workers", Requested: h.clock, ID: d.ID}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		h.do.Add(godo.Droplet{Name: fmt.Sprintf("unrelated-%d", i)})
+	}
+
+	h.refresh(t)
+
+	if got := h.targetSize(t); got != 230 {
+		t.Fatalf("target size = %d, want 230 across two pages", got)
+	}
+	if n := countOf(h.do.Requests(), "GET /v2/droplets/{id}"); n != 0 {
+		t.Fatalf("refresh fetched %d droplets one by one", n)
 	}
 }
 
@@ -343,6 +454,7 @@ func TestTemplateNodeForScaleFromZero(t *testing.T) {
 	cfg.Pools[1].Taints = []corev1.Taint{{Key: "example.com/vm", Value: "true", Effect: corev1.TaintEffectNoSchedule}}
 	cfg.Pools[1].ExtendedResources = corev1.ResourceList{"example.com/vm": resource.MustParse("1")}
 	cfg.Pools[1].Reserved = corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Gi")}
+	cfg.Pools[0].Reserved = corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("5Gi")}
 	h := newHarness(t, cfg)
 
 	res, err := h.p.NodeGroupTemplateNodeInfo(context.Background(), &protos.NodeGroupTemplateNodeInfoRequest{Id: "big"})
@@ -379,9 +491,10 @@ func TestTemplateNodeForScaleFromZero(t *testing.T) {
 		t.Errorf("taints = %v", node.Spec.Taints)
 	}
 
-	if _, err := h.p.NodeGroupTemplateNodeInfo(context.Background(), &protos.NodeGroupTemplateNodeInfoRequest{Id: "workers"}); err != nil {
-		t.Fatal(err)
-	}
+	_, err = h.p.NodeGroupTemplateNodeInfo(context.Background(), &protos.NodeGroupTemplateNodeInfoRequest{Id: "workers"})
+	wantCode(t, err, codes.FailedPrecondition, "reserves more memory")
+	_, err = h.p.NodeGroupTemplateNodeInfo(context.Background(), &protos.NodeGroupTemplateNodeInfoRequest{Id: "gpu"})
+	wantCode(t, err, codes.FailedPrecondition, "GPU")
 	if n := countOf(h.do.Requests(), "GET /v2/sizes"); n != 1 {
 		t.Fatalf("size list requests = %d, want 1 cached listing", n)
 	}

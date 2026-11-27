@@ -44,7 +44,7 @@ func TestLoadAppliesDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if cfg.NamePrefix != "c1" || cfg.JoinTimeout.Duration != 15*time.Minute || cfg.MaxDeletesPerHour != 20 || cfg.APIRequestsPerMinute != 60 {
+	if cfg.NamePrefix != "c1" || cfg.JoinTimeout.Duration != 15*time.Minute || cfg.MaxDeletesPerHour != 20 || cfg.APIRequestsPerMinute != 120 {
 		t.Errorf("defaults not applied: %+v", cfg)
 	}
 	if cfg.Pool("workers").Image != "12345" || cfg.Pool("vms").Image != "other-image" {
@@ -65,6 +65,9 @@ func TestLoadRejectsInvalidConfig(t *testing.T) {
 		"name too long":      {"cluster_id: c1", "cluster_id: " + strings.Repeat("c", 50), "63 characters"},
 		"bad taint effect":   {"effect: NoSchedule", "effect: Never", "taint"},
 		"missing vpc":        {"vpc_uuid: vpc-1", "", "vpc_uuid"},
+		"core resource":      {"example.com/vm: 1", "memory: 1Gi", "extended resource"},
+		"negative reserve":   {"max_nodes: 2", "max_nodes: 2\n    reserved: {memory: -1Gi}", "negative"},
+		"over DO API limit":  {"region: zz1", "region: zz1\napi_requests_per_minute: 300", "api_requests_per_minute"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

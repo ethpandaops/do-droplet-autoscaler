@@ -64,11 +64,11 @@ func goComments(path string, src []byte) []string {
 
 	var found []string
 	for _, group := range file.Comments {
-		if text := group.Text(); strings.Contains(text, "https://") || strings.Contains(text, "License") {
+		if group.End() < file.Package && strings.Contains(group.Text(), "License") {
 			continue
 		}
 		for _, c := range group.List {
-			if !strings.HasPrefix(c.Text, "//go:") && !strings.HasPrefix(c.Text, "//nolint:") {
+			if !strings.HasPrefix(c.Text, "//go:") && !strings.HasPrefix(c.Text, "//nolint:") && !strings.Contains(c.Text, "https://") {
 				found = append(found, fmt.Sprintf("%s: %s", fset.Position(c.Pos()), c.Text))
 			}
 		}

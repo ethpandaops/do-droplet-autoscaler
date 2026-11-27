@@ -9,9 +9,10 @@ interface and creates and deletes Droplets directly.
 
 It is built to share a DigitalOcean account with Droplets it must never touch.
 It only lists Droplets by its own ownership tag, and before every delete it
-checks that tag, the pool tag, the name it generated, a configured pool and its
-own creation record. Deletes are rate limited, and a Droplet that never joins
-the cluster is reported, not deleted, unless you allow it.
+checks that tag, the pool tag, the name it generated, a configured pool, and
+its own creation record, which binds each name to the Droplet ID DigitalOcean
+returned. Deletes are rate limited across restarts, and a Droplet that never
+joins the cluster is reported, not deleted, unless you allow it.
 
 ## Quick start
 
@@ -47,8 +48,13 @@ To run it in a cluster:
    grpc_timeout: 30s
    ```
 
-   Creating 10 Droplets takes one API call of a few seconds, so raise
-   `grpc_timeout` from its 5s default.
+   Raise `grpc_timeout` from its 5s default. Calls that change Droplets run one
+   at a time, and each deleted node costs two API requests, so at the default
+   `api_requests_per_minute` cluster-autoscaler's default 10 parallel deletes
+   take about 10 seconds.
+6. Run one replica. The creation record is updated with optimistic
+   concurrency, so a second writer fails rather than corrupts it, but pool
+   sizes are only counted correctly by one.
 
 | Flag | Default | Description |
 | --- | --- | --- |
@@ -75,10 +81,10 @@ To run it in a cluster:
 | `tags` | `[]` | Extra tags on every Droplet, such as the tag a firewall applies to |
 | `user_data` | `""` | Go template for the Droplet's user data, see [Joining nodes](#joining-nodes) |
 | `join_timeout` | `15m` | How long a new Droplet has to register as a node |
-| `delete_unregistered` | `false` | Allow deleting Droplets that never registered as a node |
+| `delete_unregistered` | `false` | Let cluster-autoscaler delete Droplets that never registered as a node |
 | `max_deletes_per_hour` | `20` | Deletes allowed in any hour; more are refused |
 | `refresh_interval` | `30s` | How often to list Droplets |
-| `api_requests_per_minute` | `60` | Client-side limit on DigitalOcean API requests |
+| `api_requests_per_minute` | `120` | Client-side limit on DigitalOcean API requests, at most 240 of DigitalOcean's 250 |
 | `pools` | required | Node pools, below |
 
 Each pool takes the fields of a DigitalOcean node pool, plus what a template
@@ -87,33 +93,43 @@ node needs when the pool is empty:
 | Key | Description |
 | --- | --- |
 | `name` | Pool name, a DNS label; it is the cluster-autoscaler node group ID |
-| `size` | Droplet size slug |
+| `size` | Droplet size slug; GPU sizes are refused, because DigitalOcean does not list GPU Droplets by tag |
 | `min_nodes`, `max_nodes` | Size bounds; `min_nodes: 0` lets the pool scale to zero |
 | `image` | Overrides the top-level `image` |
 | `labels`, `taints` | Labels and taints the nodes register with |
 | `tags` | Extra tags on this pool's Droplets |
-| `extended_resources` | Extended resources a node advertises, such as `example.com/gpu: 1` |
-| `reserved` | Resources the template node holds back from allocatable, such as `memory: 1Gi` |
+| `extended_resources` | Extended resources a node advertises, such as `example.com/device: 1` |
+| `reserved` | Resources the template node holds back from allocatable, such as `memory: 1Gi`; at most the size's capacity |
 
 ## How it works
 
 - **Node groups.** Each pool is a node group. Its target size is the number of
   Droplets the service manages in it; `DecreaseTargetSize` is refused, because
   there are never requested-but-uncreated Droplets to cancel.
-- **Scale-up.** The service records the new Droplet names in the creation
+- **Scale-up.** The service reserves the new Droplet names in the creation
   record ConfigMap, then creates them, 10 per API call, with the ownership
   tag, `do-droplet-autoscaler-pool:<pool>`, your tags, the VPC, and the
-  rendered user data. If the record cannot be written, nothing is created.
+  rendered user data, and binds each name to the ID DigitalOcean returns. If
+  the record cannot be written, nothing is created. If a create response is
+  lost, its names stay reserved against `max_nodes`, and a Droplet that
+  appears under one is reported as `unbound`, never managed or deleted.
 - **Scale-down.** cluster-autoscaler drains a node and asks for it by provider
-  ID (`digitalocean://<droplet id>`). The service deletes exactly that Droplet
-  after the checks below. Your cloud controller manager removes the Node.
+  ID (`digitalocean://<droplet id>`). The service records the delete, then
+  deletes exactly that Droplet after the checks below. Your cloud controller
+  manager removes the Node.
 - **Scale from zero.** Template nodes come from the size's vCPUs, memory and
   disk (`GET /v2/sizes`, cached), 110 pods, the pool's labels, taints and
-  extended resources, less `reserved`.
+  extended resources, less `reserved`. cluster-autoscaler prefers a real node
+  as the template while the pool has one.
 - **Reads.** A background loop lists Droplets by the ownership tag every
-  `refresh_interval`; cluster-autoscaler's calls are answered from that list.
-  cluster-autoscaler's `Refresh` fails while the list is older than three
-  intervals, so it never acts on stale state. At the defaults the service makes
+  `refresh_interval` and answers cluster-autoscaler from that list. A recorded
+  Droplet missing from the list is fetched by ID before it is dropped, so a
+  short listing does not shrink a pool. While the list is older than three
+  intervals, `Refresh`, scale-up and scale-down fail, so cluster-autoscaler
+  never acts on stale state. If the record ConfigMap disappears while Droplets
+  carry the ownership tag, refreshing fails until you restore it. The service
+  creates the ConfigMap on its first scale-up; if Droplets carry the tag
+  before then, create an empty one yourself. At the defaults the service makes
   about 2 requests a minute plus one or two per created or deleted Droplet.
 
 ## Safety
@@ -130,16 +146,21 @@ if any Droplet in the request fails one:
 | `unknown_pool` | That pool is configured |
 | `name` | Its name is `<name_prefix>-<pool>-<8 hex>` |
 | `unrecorded` | Its name is in the creation record |
-| `unregistered` | A Node with its provider ID exists, unless `delete_unregistered` is set |
-| `rate_limit` | The delete keeps the last hour within `max_deletes_per_hour` |
+| `unbound` | The record binds that name to this Droplet's ID and pool |
+| `node_mismatch` | A Node with its provider ID exists and has the name cluster-autoscaler gave |
+| `unregistered` | For cluster-autoscaler's cleanup of nodes that never registered: `delete_unregistered` is set |
+| `registered` | For that cleanup: the Droplet has not registered since |
+| `min_nodes` | The pool keeps `min_nodes` Droplets |
+| `rate_limit` | The record's deletes in the last hour plus this request stay within `max_deletes_per_hour`; checked before any API call |
 
 Droplets with the ownership tag that fail a check are not managed at all:
 cluster-autoscaler never sees them, and
 `do_droplet_autoscaler_suspect_droplets{pool,reason}` counts them, together
 with managed Droplets older than `join_timeout` that have not registered
 (`reason="unregistered"`). cluster-autoscaler asks to delete nodes that never
-register after its `--max-node-provision-time`; with `delete_unregistered`
-off that is refused, so a Droplet that fails to boot stays for you to inspect.
+register after its `--max-node-provision-time`, marking them with
+`k8s.io/cluster-autoscaler/fake-node-reason`; with `delete_unregistered` off
+that is refused, so a Droplet that fails to boot stays for you to inspect.
 
 Alert on any increase of `do_droplet_autoscaler_refused_deletes_total` and on
 `do_droplet_autoscaler_suspect_droplets > 0`.
@@ -185,7 +206,9 @@ API. A test loop plays the Droplet's part: it registers a node from each new
 Droplet's rendered user data, and removes the node when the Droplet is
 deleted. The tests cover scale-up, scale-down of exactly the drained Droplets,
 scale from zero and back, refusing to delete Droplets the service did not
-create, and keeping and reporting a Droplet that never joins.
+create, and keeping and reporting a Droplet that never joins. The fake API
+refuses to list Droplets without a tag filter, and the unit tests cover lost
+create responses, restarts, short listings and late joins.
 
 ## License
 

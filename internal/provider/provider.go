@@ -32,6 +32,7 @@ const (
 	OwnerTagPrefix   = "do-droplet-autoscaler:"
 	PoolTagPrefix    = "do-droplet-autoscaler-pool:"
 	ProviderIDPrefix = "digitalocean://"
+	fakeNodeReason   = "k8s.io/cluster-autoscaler/fake-node-reason"
 	createBatch      = 10
 	deleteWindow     = time.Hour
 )
@@ -49,14 +50,14 @@ type Provider struct {
 	now      func() time.Time
 
 	mutate sync.Mutex
-	sizes  map[string]godo.Size
+
+	sizesMu sync.Mutex
+	sizes   map[string]godo.Size
 
 	mu        sync.Mutex
-	gen       int
 	refreshed time.Time
 	droplets  map[int]godo.Droplet
 	deleting  map[int]string
-	deletes   []time.Time
 }
 
 func New(cfg *config.Config, do *godo.Client, kube kubernetes.Interface, nodes corev1listers.NodeLister, namespace, recordName string, reg prometheus.Registerer, log *slog.Logger) (*Provider, error) {
@@ -118,9 +119,8 @@ func (p *Provider) Run(ctx context.Context) {
 }
 
 func (p *Provider) refresh(ctx context.Context) error {
-	p.mu.Lock()
-	gen := p.gen
-	p.mu.Unlock()
+	p.mutate.Lock()
+	defer p.mutate.Unlock()
 
 	owned, err := listAll(ctx, func(ctx context.Context, opt *godo.ListOptions) ([]godo.Droplet, *godo.Response, error) {
 		return p.do.Droplets.ListByTag(ctx, p.ownerTag(), opt)
@@ -128,9 +128,12 @@ func (p *Provider) refresh(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("list droplets: %w", err)
 	}
-	recorded, err := p.record.load(ctx)
+	cm, led, err := p.record.get(ctx)
 	if err != nil {
 		return fmt.Errorf("load record: %w", err)
+	}
+	if cm == nil && len(owned) > 0 {
+		return fmt.Errorf("creation record %s/%s is missing but %d droplets carry %s", p.record.namespace, p.record.name, len(owned), p.ownerTag())
 	}
 	registered, err := p.registered()
 	if err != nil {
@@ -138,79 +141,86 @@ func (p *Provider) refresh(ctx context.Context) error {
 	}
 
 	now := p.now()
-	managed := map[int]godo.Droplet{}
-	present := map[string]bool{}
+	managed, deleting := map[int]godo.Droplet{}, map[int]string{}
+	listed := map[string]bool{}
 	suspects := map[[2]string]float64{}
+	suspect := func(d godo.Droplet, pool, reason string) {
+		suspects[[2]string{pool, reason}]++
+		p.log.Warn("suspect droplet", "id", d.ID, "name", d.Name, "pool", pool, "reason", reason)
+	}
 	for _, d := range owned {
-		present[d.Name] = true
+		listed[d.Name] = true
 		pool := PoolOf(d)
-		reason := p.check(d, pool, recorded)
-		if reason == "" {
+		switch reason := p.check(d, pool, led); {
+		case reason != "":
+			suspect(d, pool, reason)
+		case !led[d.Name].Deleted.IsZero():
+			deleting[d.ID] = pool
+		default:
 			managed[d.ID] = d
-			if created, _ := time.Parse(time.RFC3339, d.Created); !registered[ProviderID(d.ID)] && now.Sub(created) > p.cfg.JoinTimeout.Duration {
-				reason = "unregistered"
+			if _, ok := registered[ProviderID(d.ID)]; !ok && now.Sub(led[d.Name].Requested) > p.cfg.JoinTimeout.Duration {
+				suspect(d, pool, "unregistered")
 			}
 		}
-		if reason != "" {
-			suspects[[2]string{pool, reason}]++
-			p.log.Warn("suspect droplet", "id", d.ID, "name", d.Name, "pool", pool, "reason", reason)
+	}
+
+	var stale []string
+	for name, e := range led {
+		switch {
+		case listed[name]:
+		case e.ID == 0:
+			if now.Sub(e.Requested) > p.cfg.JoinTimeout.Duration {
+				stale = append(stale, name)
+			}
+		case !e.Deleted.IsZero():
+			if now.Sub(e.Deleted) > deleteWindow {
+				stale = append(stale, name)
+			}
+		default:
+			d, resp, err := p.do.Droplets.Get(ctx, e.ID)
+			if resp != nil && resp.StatusCode == http.StatusNotFound {
+				stale = append(stale, name)
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("get unlisted droplet %d: %w", e.ID, err)
+			}
+			if p.check(*d, e.Pool, led) == "" {
+				managed[d.ID] = *d
+			}
 		}
 	}
+	if len(stale) > 0 {
+		if err := p.record.update(ctx, func(l ledger) error {
+			for _, name := range stale {
+				delete(l, name)
+			}
+			return nil
+		}); err != nil {
+			return fmt.Errorf("prune record: %w", err)
+		}
+	}
+
 	p.metrics.suspects.Reset()
 	for k, v := range suspects {
 		p.metrics.suspects.WithLabelValues(k[0], k[1]).Set(v)
 	}
-
-	if err := p.pruneRecord(ctx, recorded, present, now); err != nil {
-		p.log.Warn("prune record failed", "err", err)
-	}
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for id := range p.deleting {
-		if _, ok := managed[id]; ok {
-			delete(managed, id)
-		} else {
-			delete(p.deleting, id)
-		}
-	}
-	if p.gen != gen {
-		return nil
-	}
-	p.droplets = managed
-	p.refreshed = now
 	p.metrics.droplets.Reset()
 	for _, d := range managed {
 		p.metrics.droplets.WithLabelValues(PoolOf(d)).Inc()
 	}
 
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.droplets, p.deleting, p.refreshed = managed, deleting, now
+
 	return nil
 }
 
-func (p *Provider) pruneRecord(ctx context.Context, recorded map[string]string, present map[string]bool, now time.Time) error {
-	var stale []string
-	for name, at := range recorded {
-		if t, err := time.Parse(time.RFC3339, at); !present[name] && (err != nil || now.Sub(t) > p.cfg.JoinTimeout.Duration) {
-			stale = append(stale, name)
-		}
-	}
-	if len(stale) == 0 {
-		return nil
-	}
-
-	p.mutate.Lock()
-	defer p.mutate.Unlock()
-
-	return p.record.update(ctx, func(m map[string]string) {
-		for _, name := range stale {
-			delete(m, name)
-		}
-	})
-}
-
-func (p *Provider) check(d godo.Droplet, pool string, recorded map[string]string) string {
+func (p *Provider) check(d godo.Droplet, pool string, led ledger) string {
 	suffix, named := strings.CutPrefix(d.Name, p.cfg.NamePrefix+"-"+pool+"-")
 	_, hexErr := hex.DecodeString(suffix)
+	e, recorded := led[d.Name]
 	switch {
 	case !slices.Contains(d.Tags, p.ownerTag()):
 		return "owner_tag"
@@ -220,24 +230,26 @@ func (p *Provider) check(d godo.Droplet, pool string, recorded map[string]string
 		return "unknown_pool"
 	case !named || len(suffix) != 8 || hexErr != nil:
 		return "name"
-	case recorded[d.Name] == "":
+	case !recorded:
 		return "unrecorded"
+	case e.ID != d.ID || e.Pool != pool:
+		return "unbound"
 	}
 
 	return ""
 }
 
-func (p *Provider) registered() (map[string]bool, error) {
+func (p *Provider) registered() (map[string]string, error) {
 	nodes, err := p.nodes.List(labels.Everything())
 	if err != nil {
 		return nil, fmt.Errorf("list nodes: %w", err)
 	}
-	set := map[string]bool{}
+	names := map[string]string{}
 	for _, n := range nodes {
-		set[n.Spec.ProviderID] = true
+		names[n.Spec.ProviderID] = n.Name
 	}
 
-	return set, nil
+	return names, nil
 }
 
 func (p *Provider) ownerTag() string {
@@ -250,6 +262,16 @@ func (p *Provider) pool(id string) (*config.Pool, error) {
 	}
 
 	return nil, status.Errorf(codes.NotFound, "no pool %q", id)
+}
+
+func (p *Provider) fresh() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.now().Sub(p.refreshed) > 3*p.cfg.RefreshInterval.Duration {
+		return status.Errorf(codes.Unavailable, "droplet list is stale, last refreshed %s", p.refreshed.Format(time.RFC3339))
+	}
+
+	return nil
 }
 
 func (p *Provider) count(pool string) int {
@@ -355,15 +377,14 @@ func (p *Provider) NodeGroupIncreaseSize(ctx context.Context, req *protos.NodeGr
 	if delta <= 0 {
 		return nil, status.Errorf(codes.InvalidArgument, "delta must be positive, got %d", delta)
 	}
+	if _, err := p.size(ctx, pool.Size); err != nil {
+		return nil, err
+	}
 
 	p.mutate.Lock()
 	defer p.mutate.Unlock()
-
-	p.mu.Lock()
-	current := p.count(pool.Name)
-	p.mu.Unlock()
-	if current+delta > pool.MaxNodes {
-		return nil, status.Errorf(codes.InvalidArgument, "pool %s: %d droplets plus %d exceeds max_nodes %d", pool.Name, current, delta, pool.MaxNodes)
+	if err := p.fresh(); err != nil {
+		return nil, err
 	}
 
 	var userData strings.Builder
@@ -376,13 +397,28 @@ func (p *Provider) NodeGroupIncreaseSize(ctx context.Context, req *protos.NodeGr
 	for i := range names {
 		names[i] = fmt.Sprintf("%s-%s-%08x", p.cfg.NamePrefix, pool.Name, rand.Uint32())
 	}
-	createdAt := p.now().UTC().Format(time.RFC3339)
-	if err := p.record.update(ctx, func(m map[string]string) {
-		for _, name := range names {
-			m[name] = createdAt
+	p.mu.Lock()
+	current := p.count(pool.Name)
+	p.mu.Unlock()
+	if err := p.record.update(ctx, func(l ledger) error {
+		pending := 0
+		for _, e := range l {
+			if e.Pool == pool.Name && e.ID == 0 {
+				pending++
+			}
 		}
+		if current+pending+delta > pool.MaxNodes {
+			return status.Errorf(codes.InvalidArgument, "pool %s: %d droplets and %d pending creates plus %d exceeds max_nodes %d", pool.Name, current, pending, delta, pool.MaxNodes)
+		}
+		for _, name := range names {
+			l[name] = entry{Pool: pool.Name, Requested: p.now()}
+		}
+		return nil
 	}); err != nil {
-		return nil, status.Errorf(codes.Unavailable, "write record: %v", err)
+		if _, ok := status.FromError(err); ok {
+			return nil, err
+		}
+		return nil, status.Errorf(codes.Unavailable, "reserve names in record: %v", err)
 	}
 
 	request := godo.DropletMultiCreateRequest{
@@ -403,16 +439,25 @@ func (p *Provider) NodeGroupIncreaseSize(ctx context.Context, req *protos.NodeGr
 	for batch := range slices.Chunk(names, createBatch) {
 		request.Names = batch
 		created, _, err := p.do.Droplets.CreateMultiple(ctx, &request)
+		if err != nil {
+			return nil, status.Errorf(codes.Unavailable, "create droplets: %v", err)
+		}
+		if err := p.record.update(ctx, func(l ledger) error {
+			for _, d := range created {
+				e := l[d.Name]
+				e.ID = d.ID
+				l[d.Name] = e
+			}
+			return nil
+		}); err != nil {
+			return nil, status.Errorf(codes.Unavailable, "bind created droplets in record: %v", err)
+		}
 		p.mu.Lock()
 		for _, d := range created {
 			p.droplets[d.ID] = d
 		}
-		p.gen++
 		p.mu.Unlock()
 		p.metrics.created.WithLabelValues(pool.Name).Add(float64(len(created)))
-		if err != nil {
-			return nil, status.Errorf(codes.Unavailable, "create droplets: %v", err)
-		}
 		p.log.Info("created droplets", "pool", pool.Name, "names", batch)
 	}
 
@@ -431,17 +476,29 @@ func (p *Provider) NodeGroupDeleteNodes(ctx context.Context, req *protos.NodeGro
 
 	p.mutate.Lock()
 	defer p.mutate.Unlock()
+	if err := p.fresh(); err != nil {
+		return nil, err
+	}
 
-	recorded, err := p.record.load(ctx)
+	_, led, err := p.record.get(ctx)
 	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "load record: %v", err)
+	}
+	recent := 0
+	for _, e := range led {
+		if p.now().Sub(e.Deleted) < deleteWindow {
+			recent++
+		}
+	}
+	if recent+len(req.GetNodes()) > p.cfg.MaxDeletesPerHour {
+		return nil, p.refuse(pool.Name, "rate_limit", fmt.Sprintf("%d nodes after %d deletes in the last hour", len(req.GetNodes()), recent))
 	}
 	registered, err := p.registered()
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, err.Error())
 	}
 
-	var targets []godo.Droplet
+	targets := map[int]godo.Droplet{}
 	for _, node := range req.GetNodes() {
 		d, resp, err := p.do.Droplets.Get(ctx, parseProviderID(node.GetProviderID()))
 		if resp != nil && resp.StatusCode == http.StatusNotFound {
@@ -450,44 +507,52 @@ func (p *Provider) NodeGroupDeleteNodes(ctx context.Context, req *protos.NodeGro
 		if err != nil {
 			return nil, status.Errorf(codes.Unavailable, "get droplet for %s: %v", node.GetProviderID(), err)
 		}
-		reason := p.check(*d, pool.Name, recorded)
-		if reason == "" && !p.cfg.DeleteUnregistered && !registered[ProviderID(d.ID)] {
+		_, synthetic := node.GetAnnotations()[fakeNodeReason]
+		nodeName, joined := registered[ProviderID(d.ID)]
+		reason := p.check(*d, pool.Name, led)
+		switch {
+		case reason != "":
+		case synthetic && !p.cfg.DeleteUnregistered:
 			reason = "unregistered"
+		case synthetic && joined:
+			reason = "registered"
+		case !synthetic && (!joined || nodeName != node.GetName()):
+			reason = "node_mismatch"
 		}
 		if reason != "" {
 			return nil, p.refuse(pool.Name, reason, fmt.Sprintf("droplet %d (%s)", d.ID, d.Name))
 		}
-		targets = append(targets, *d)
+		targets[d.ID] = *d
 	}
 
 	p.mu.Lock()
-	p.deletes = slices.DeleteFunc(p.deletes, func(t time.Time) bool { return p.now().Sub(t) > deleteWindow })
-	recent := len(p.deletes)
+	remaining := p.count(pool.Name) - len(targets)
 	p.mu.Unlock()
-	if recent+len(targets) > p.cfg.MaxDeletesPerHour {
-		return nil, p.refuse(pool.Name, "rate_limit", fmt.Sprintf("%d droplets after %d deletes in the last hour", len(targets), recent))
+	if remaining < pool.MinNodes {
+		return nil, p.refuse(pool.Name, "min_nodes", fmt.Sprintf("%d droplets, leaving %d of min_nodes %d", len(targets), remaining, pool.MinNodes))
 	}
 
-	var names []string
-	defer func() {
-		if err := p.record.update(ctx, func(m map[string]string) {
-			for _, name := range names {
-				delete(m, name)
+	if err := p.record.update(ctx, func(l ledger) error {
+		for _, d := range targets {
+			e := l[d.Name]
+			if e.Deleted.IsZero() {
+				e.Deleted = p.now()
 			}
-		}); err != nil {
-			p.log.Warn("remove deleted droplets from record failed", "err", err)
+			l[d.Name] = e
 		}
-	}()
+		return nil
+	}); err != nil {
+		return nil, status.Errorf(codes.Unavailable, "reserve deletes in record: %v", err)
+	}
+
 	for _, d := range targets {
-		if _, err := p.do.Droplets.Delete(ctx, d.ID); err != nil {
+		resp, err := p.do.Droplets.Delete(ctx, d.ID)
+		if err != nil && (resp == nil || resp.StatusCode != http.StatusNotFound) {
 			return nil, status.Errorf(codes.Unavailable, "delete droplet %d: %v", d.ID, err)
 		}
-		names = append(names, d.Name)
 		p.mu.Lock()
-		p.deletes = append(p.deletes, p.now())
 		p.deleting[d.ID] = pool.Name
 		delete(p.droplets, d.ID)
-		p.gen++
 		p.mu.Unlock()
 		p.metrics.deleted.WithLabelValues(pool.Name).Inc()
 		p.log.Info("deleted droplet", "pool", pool.Name, "id", d.ID, "name", d.Name)
@@ -504,11 +569,8 @@ func (p *Provider) refuse(pool, reason, what string) error {
 }
 
 func (p *Provider) Refresh(context.Context, *protos.RefreshRequest) (*protos.RefreshResponse, error) {
-	p.mu.Lock()
-	refreshed := p.refreshed
-	p.mu.Unlock()
-	if p.now().Sub(refreshed) > 3*p.cfg.RefreshInterval.Duration {
-		return nil, status.Errorf(codes.Unavailable, "droplet list is stale, last refreshed %s", refreshed.Format(time.RFC3339))
+	if err := p.fresh(); err != nil {
+		return nil, err
 	}
 
 	return &protos.RefreshResponse{}, nil

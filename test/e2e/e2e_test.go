@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,6 +32,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
 
@@ -78,6 +80,9 @@ pools:
 `
 
 type env struct {
+	mu          sync.Mutex
+	joined      map[string]types.UID
+	selected    map[string]bool
 	kube        kubernetes.Interface
 	do          *fakedo.Server
 	metricsURL  string
@@ -97,7 +102,7 @@ func TestEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &env{kube: kubernetes.NewForConfigOrDie(restConfig), do: fakedo.New(sizes...), certs: newCerts(t)}
+	e := &env{kube: kubernetes.NewForConfigOrDie(restConfig), do: fakedo.New(sizes...), certs: newCerts(t), joined: map[string]types.UID{}, selected: map[string]bool{}}
 	api := httptest.NewServer(e.do)
 	t.Cleanup(api.Close)
 
@@ -106,6 +111,10 @@ func TestEndToEnd(t *testing.T) {
 	impostor := e.do.Add(godo.Droplet{Name: "e2e-workers-0badf00d", SizeSlug: "s-2vcpu-4gb", Tags: []string{owner, workersTag}})
 	for _, d := range []godo.Droplet{bystander, impostor} {
 		e.joinNode(ctx, t, d, config.Pool{Labels: map[string]string{poolLabel: "workers"}, Taints: []corev1.Taint{{Key: "example.com/foreign", Effect: corev1.TaintEffectNoSchedule}}})
+	}
+
+	if _, err := e.kube.CoreV1().ConfigMaps("kube-system").Create(ctx, &corev1.ConfigMap{Name: "do-droplet-autoscaler", Namespace: "kube-system"}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
 	}
 
 	dir := logDir(t)
@@ -132,6 +141,11 @@ func TestEndToEnd(t *testing.T) {
 		"--skip-nodes-with-local-storage=false", "--skip-nodes-with-system-pods=false")
 
 	go e.simulateDroplets(ctx, t)
+	client := e.client(t)
+	eventually(t, time.Minute, "the service to load droplets", func() bool {
+		_, err := client.Refresh(ctx, &protos.RefreshRequest{})
+		return err == nil
+	})
 
 	t.Run("mTLS is required", func(t *testing.T) {
 		conn, err := grpc.NewClient(e.grpcAddress, grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{RootCAs: e.certs.pool})))
@@ -145,11 +159,6 @@ func TestEndToEnd(t *testing.T) {
 	})
 
 	t.Run("refuses to delete droplets it did not create", func(t *testing.T) {
-		client := e.client(t)
-		eventually(t, time.Minute, "the service to load droplets", func() bool {
-			_, err := client.Refresh(ctx, &protos.RefreshRequest{})
-			return err == nil
-		})
 		for _, d := range []godo.Droplet{bystander, impostor} {
 			_, err := client.NodeGroupDeleteNodes(ctx, &protos.NodeGroupDeleteNodesRequest{Id: "workers", Nodes: []*protos.ExternalGrpcNode{{ProviderID: provider.ProviderID(d.ID), Name: d.Name}}})
 			if status.Code(err) != codes.FailedPrecondition {
@@ -182,6 +191,13 @@ func TestEndToEnd(t *testing.T) {
 
 		eventually(t, 3*time.Minute, "workers to shrink to one droplet", func() bool { return len(e.pool("workers")) == 1 })
 		left := e.pool("workers")[0]
+		e.mu.Lock()
+		for _, d := range created {
+			if d.ID != left.ID && !e.selected[d.Name] {
+				t.Errorf("droplet %s was deleted, but cluster-autoscaler had not marked its node for deletion", d.Name)
+			}
+		}
+		e.mu.Unlock()
 		pods, err := e.kube.CoreV1().Pods("default").List(ctx, metav1.ListOptions{LabelSelector: "app=web"})
 		if err != nil {
 			t.Fatal(err)
@@ -245,27 +261,34 @@ func (e *env) client(t *testing.T) protos.CloudProviderClient {
 }
 
 func (e *env) simulateDroplets(ctx context.Context, t *testing.T) {
-	joined := map[int]bool{}
 	for ctx.Err() == nil {
 		droplets := e.do.Droplets()
 		for _, d := range droplets {
 			var pool config.Pool
-			if joined[d.ID] || json.Unmarshal([]byte(e.do.UserData(d.ID)), &pool) != nil || pool.Name == "lazy" {
+			e.mu.Lock()
+			_, joined := e.joined[d.Name]
+			e.mu.Unlock()
+			if joined || json.Unmarshal([]byte(e.do.UserData(d.ID)), &pool) != nil || pool.Name == "lazy" {
 				continue
 			}
 			e.joinNode(ctx, t, d, pool)
 			e.do.SetStatus(d.ID, "active")
-			joined[d.ID] = true
 		}
 
-		nodes, err := e.kube.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
-		if err == nil {
-			for _, node := range nodes.Items {
-				if !slices.ContainsFunc(droplets, func(d godo.Droplet) bool { return provider.ProviderID(d.ID) == node.Spec.ProviderID }) {
-					_ = e.kube.CoreV1().Nodes().Delete(ctx, node.Name, metav1.DeleteOptions{})
-				}
+		e.mu.Lock()
+		for name, uid := range e.joined {
+			if slices.ContainsFunc(droplets, func(d godo.Droplet) bool { return d.Name == name }) {
+				continue
+			}
+			if node, err := e.kube.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{}); err == nil {
+				e.selected[name] = slices.ContainsFunc(node.Spec.Taints, func(t corev1.Taint) bool { return t.Key == "ToBeDeletedByClusterAutoscaler" })
+			}
+			err := e.kube.CoreV1().Nodes().Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}})
+			if err == nil || apierrors.IsNotFound(err) {
+				delete(e.joined, name)
 			}
 		}
+		e.mu.Unlock()
 		time.Sleep(time.Second)
 	}
 }
@@ -285,9 +308,16 @@ func (e *env) joinNode(ctx context.Context, t *testing.T, d godo.Droplet, pool c
 		Spec:   corev1.NodeSpec{ProviderID: provider.ProviderID(d.ID), Taints: pool.Taints},
 		Status: corev1.NodeStatus{Capacity: capacity, Allocatable: capacity},
 	}
-	if _, err := e.kube.CoreV1().Nodes().Create(ctx, node, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) && ctx.Err() == nil {
-		t.Errorf("join %s: %v", d.Name, err)
+	created, err := e.kube.CoreV1().Nodes().Create(ctx, node, metav1.CreateOptions{})
+	if err != nil {
+		if ctx.Err() == nil {
+			t.Errorf("join %s: %v", d.Name, err)
+		}
+		return
 	}
+	e.mu.Lock()
+	e.joined[d.Name] = created.UID
+	e.mu.Unlock()
 }
 
 func (e *env) pool(name string) []godo.Droplet {

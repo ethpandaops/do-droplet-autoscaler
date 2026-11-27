@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"slices"
 	"strconv"
@@ -23,10 +24,11 @@ type Server struct {
 	sizes    []godo.Size
 	requests []string
 	failing  map[string]bool
+	hidden   map[int]bool
 }
 
 func New(sizes ...godo.Size) *Server {
-	return &Server{nextID: 1000, droplets: map[int]*godo.Droplet{}, userData: map[int]string{}, sizes: sizes, failing: map[string]bool{}}
+	return &Server{nextID: 1000, droplets: map[int]*godo.Droplet{}, userData: map[int]string{}, sizes: sizes, failing: map[string]bool{}, hidden: map[int]bool{}}
 }
 
 func (s *Server) Add(d godo.Droplet) godo.Droplet {
@@ -71,10 +73,22 @@ func (s *Server) Requests() []string {
 	return slices.Clone(s.requests)
 }
 
-func (s *Server) Fail(route string, fail bool) {
+func (s *Server) Fail(route string, afterEffect bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.failing[route] = fail
+	s.failing[route] = afterEffect
+}
+
+func (s *Server) Heal(route string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.failing, route)
+}
+
+func (s *Server) Hide(id int, hidden bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hidden[id] = hidden
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -90,10 +104,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	_, route := mux.Handler(r)
 	s.requests = append(s.requests, route)
+	afterEffect, failing := s.failing[route]
 	switch {
 	case r.Header.Get("Authorization") == "":
 		writeError(w, http.StatusUnauthorized, "unauthorized")
-	case s.failing[route]:
+	case failing && afterEffect:
+		mux.ServeHTTP(httptest.NewRecorder(), r)
+		writeError(w, http.StatusInternalServerError, "injected failure after the change")
+	case failing:
 		writeError(w, http.StatusInternalServerError, "injected failure")
 	default:
 		mux.ServeHTTP(w, r)
@@ -102,9 +120,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 	tag := r.URL.Query().Get("tag_name")
+	if tag == "" {
+		writeError(w, http.StatusBadRequest, "this fake only lists droplets by tag")
+		return
+	}
 	var out []godo.Droplet
 	for _, d := range s.droplets {
-		if tag == "" || slices.Contains(d.Tags, tag) {
+		if slices.Contains(d.Tags, tag) && !s.hidden[d.ID] {
 			out = append(out, *d)
 		}
 	}
