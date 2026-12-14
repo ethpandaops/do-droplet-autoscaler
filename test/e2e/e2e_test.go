@@ -202,7 +202,21 @@ func TestEndToEnd(t *testing.T) {
 	t.Run("scale-down deletes exactly the drained droplets", func(t *testing.T) {
 		e.scale(ctx, t, "web", 1)
 
-		eventually(t, 3*time.Minute, "workers to shrink to one droplet", func() bool { return len(e.pool("workers")) == 1 })
+		eventually(t, 3*time.Minute, "workers to shrink to one droplet and the deleted droplets' nodes to be checked", func() bool {
+			pool := e.pool("workers")
+			if len(pool) != 1 {
+				return false
+			}
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			for _, d := range created {
+				if _, joined := e.joined[d.Name]; joined && d.ID != pool[0].ID {
+					return false
+				}
+			}
+
+			return true
+		})
 		left := e.pool("workers")[0]
 		e.mu.Lock()
 		for _, d := range created {
