@@ -74,8 +74,8 @@ To run it in a cluster:
 | --- | --- | --- |
 | `cluster_id` | required | Identifies the cluster in the ownership tag `do-droplet-autoscaler:<cluster_id>`. Use a value no other cluster has, such as a UUID |
 | `name_prefix` | `cluster_id` | Droplets are named `<name_prefix>-<pool>-<8 hex>` |
-| `region` | required | Region slug, such as `nyc3` |
-| `vpc_uuid` | required | VPC the Droplets join |
+| `region` | | Region slug, such as `nyc3`; the default for pools that set none |
+| `vpc_uuid`, `vpc_name` | | The VPC, by UUID or by name, that pools in the top-level region join unless they set their own |
 | `image` | required | Image ID or slug; a pool can override it |
 | `ssh_keys` | `[]` | SSH key fingerprints |
 | `tags` | `[]` | Extra tags on every Droplet, such as the tag a firewall applies to |
@@ -88,13 +88,17 @@ To run it in a cluster:
 | `pools` | required | Node pools, below |
 
 Each pool takes the fields of a DigitalOcean node pool, plus what a template
-node needs when the pool is empty:
+node needs when the pool is empty. Pools can be in different regions, so one
+service and one cluster-autoscaler can serve a cluster whose nodes span
+regions:
 
 | Key | Description |
 | --- | --- |
 | `name` | Pool name, a DNS label; it is the cluster-autoscaler node group ID |
 | `size` | Droplet size slug; GPU sizes are refused, because DigitalOcean does not list GPU Droplets by tag |
 | `min_nodes`, `max_nodes` | Size bounds; `min_nodes: 0` lets the pool scale to zero |
+| `region` | Overrides the top-level `region`; every pool needs one |
+| `vpc_uuid`, `vpc_name` | The pool's VPC, by UUID or by name in the pool's region. A pool outside the top-level region has to set one |
 | `image` | Overrides the top-level `image` |
 | `labels`, `taints` | Labels and taints the nodes register with |
 | `tags` | Extra tags on this pool's Droplets |
@@ -119,8 +123,17 @@ node needs when the pool is empty:
   manager removes the Node.
 - **Scale from zero.** Template nodes come from the size's vCPUs, memory and
   disk (`GET /v2/sizes`, cached), 110 pods, the pool's labels, taints and
-  extended resources, less `reserved`. cluster-autoscaler prefers a real node
+  extended resources, less `reserved`. They carry the pool's region as
+  `topology.kubernetes.io/region` and as `region`, the topology key
+  csi-digitalocean gives its volumes, so a pod bound to a volume can scale up
+  an empty pool in the volume's region. cluster-autoscaler prefers a real node
   as the template while the pool has one.
+- **Regions.** Before a scale-up, and before answering for a template node,
+  the service checks that the pool's size is offered in its region and that
+  its image is available there (`GET /v2/images/<id or slug>`); a pool that
+  fails either is refused with `FailedPrecondition`. A `vpc_name` is looked up
+  in the pool's region (`GET /v2/vpcs`) and must match exactly one VPC. Checks
+  that pass are cached until the service restarts.
 - **Reads.** A background loop lists Droplets by the ownership tag every
   `refresh_interval` and answers cluster-autoscaler from that list. A recorded
   Droplet missing from the list is fetched by ID before it is dropped, so a
@@ -169,9 +182,9 @@ Alert on any increase of `do_droplet_autoscaler_refused_deletes_total` and on
 
 The service does not configure the node; the image does. `user_data` is a
 [Go template](https://pkg.go.dev/text/template) rendered once per scale-up
-with `.ClusterID`, `.Region` and `.Pool` (the pool's configuration), and two
-functions: `json` and `file`, which reads a file at render time, such as a
-mounted join token. For example:
+with `.ClusterID`, `.Region` (the pool's region) and `.Pool` (the pool's
+configuration), and two functions: `json` and `file`, which reads a file at
+render time, such as a mounted join token. For example:
 
 ```yaml
 user_data: |
@@ -205,7 +218,7 @@ cluster-autoscaler release in `externalgrpc` mode over mTLS, against the fake
 API. A test loop plays the Droplet's part: it registers a node from each new
 Droplet's rendered user data, and removes the node when the Droplet is
 deleted. The tests cover scale-up, scale-down of exactly the drained Droplets,
-scale from zero and back, refusing to delete Droplets the service did not
+scale from zero and back, scaling up only the pool in a bound volume's region, refusing to delete Droplets the service did not
 create, and keeping and reporting a Droplet that never joins. The fake API
 refuses to list Droplets without a tag filter, and the unit tests cover lost
 create responses, restarts, short listings and late joins.

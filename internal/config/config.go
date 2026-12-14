@@ -25,6 +25,7 @@ type Config struct {
 	NamePrefix           string          `json:"name_prefix"`
 	Region               string          `json:"region"`
 	VPCUUID              string          `json:"vpc_uuid"`
+	VPCName              string          `json:"vpc_name"`
 	Image                string          `json:"image"`
 	SSHKeys              []string        `json:"ssh_keys"`
 	Tags                 []string        `json:"tags"`
@@ -42,6 +43,9 @@ type Pool struct {
 	Size              string              `json:"size"`
 	MinNodes          int                 `json:"min_nodes"`
 	MaxNodes          int                 `json:"max_nodes"`
+	Region            string              `json:"region"`
+	VPCUUID           string              `json:"vpc_uuid"`
+	VPCName           string              `json:"vpc_name"`
 	Image             string              `json:"image"`
 	Labels            map[string]string   `json:"labels"`
 	Taints            []corev1.Taint      `json:"taints"`
@@ -70,8 +74,15 @@ func Load(path string) (*Config, error) {
 	}
 
 	for i := range cfg.Pools {
-		if cfg.Pools[i].Image == "" {
-			cfg.Pools[i].Image = cfg.Image
+		pool := &cfg.Pools[i]
+		if pool.Image == "" {
+			pool.Image = cfg.Image
+		}
+		if pool.Region == "" {
+			pool.Region = cfg.Region
+		}
+		if pool.Region == cfg.Region && pool.VPCUUID == "" && pool.VPCName == "" {
+			pool.VPCUUID, pool.VPCName = cfg.VPCUUID, cfg.VPCName
 		}
 	}
 
@@ -98,8 +109,7 @@ func (c *Config) validate() error {
 
 	check(tagValue.MatchString(c.ClusterID), "cluster_id %q must be letters, digits, dashes or underscores", c.ClusterID)
 	check(dnsLabel.MatchString(c.NamePrefix), "name_prefix %q must be a lowercase DNS label", c.NamePrefix)
-	check(c.Region != "", "region is required")
-	check(c.VPCUUID != "", "vpc_uuid is required")
+	check(c.VPCUUID == "" || c.VPCName == "", "set vpc_uuid or vpc_name, not both")
 	check(c.JoinTimeout.Duration > 0, "join_timeout must be positive")
 	check(c.MaxDeletesPerHour > 0, "max_deletes_per_hour must be positive")
 	check(c.RefreshInterval.Duration > 0, "refresh_interval must be positive")
@@ -113,6 +123,8 @@ func (c *Config) validate() error {
 		check(!seen[p.Name], "pool %q is defined twice", p.Name)
 		check(p.Size != "", "pool %q: size is required", p.Name)
 		check(p.Image != "", "pool %q: image is required", p.Name)
+		check(p.Region != "", "pool %q: region is required, at the top level or in the pool", p.Name)
+		check((p.VPCUUID == "") != (p.VPCName == ""), "pool %q: set one of vpc_uuid or vpc_name; a pool outside the top-level region needs its own", p.Name)
 		check(p.MinNodes >= 0 && p.MinNodes <= p.MaxNodes && p.MaxNodes > 0, "pool %q: need 0 <= min_nodes <= max_nodes and max_nodes > 0", p.Name)
 		for _, t := range p.Taints {
 			check(t.Key != "" && (t.Effect == corev1.TaintEffectNoSchedule || t.Effect == corev1.TaintEffectPreferNoSchedule || t.Effect == corev1.TaintEffectNoExecute),

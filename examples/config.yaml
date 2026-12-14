@@ -28,3 +28,11 @@ pools:
         effect: NoSchedule
     reserved:
       memory: 2Gi
+  - name: workers-lon1
+    size: s-4vcpu-8gb
+    min_nodes: 0
+    max_nodes: 10
+    region: lon1
+    vpc_name: demo-lon1
+    labels:
+      example.com/pool: workers-lon1

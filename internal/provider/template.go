@@ -14,18 +14,24 @@ import (
 	"github.com/ethpandaops/do-droplet-autoscaler/internal/protos"
 )
 
-const maxPods = 110
+const (
+	maxPods        = 110
+	csiRegionLabel = "region"
+)
 
 func (p *Provider) NodeGroupTemplateNodeInfo(ctx context.Context, req *protos.NodeGroupTemplateNodeInfoRequest) (*protos.NodeGroupTemplateNodeInfoResponse, error) {
 	pool, err := p.pool(req.GetId())
 	if err != nil {
 		return nil, err
 	}
-	size, err := p.size(ctx, pool.Size)
+	size, err := p.size(ctx, pool)
 	if err != nil {
 		return nil, err
 	}
-	node, err := templateNode(p.cfg, pool, size)
+	if err := p.checkImage(ctx, pool); err != nil {
+		return nil, err
+	}
+	node, err := templateNode(pool, size)
 	if err != nil {
 		return nil, err
 	}
@@ -37,32 +43,7 @@ func (p *Provider) NodeGroupTemplateNodeInfo(ctx context.Context, req *protos.No
 	return &protos.NodeGroupTemplateNodeInfoResponse{NodeBytes: b}, nil
 }
 
-func (p *Provider) size(ctx context.Context, slug string) (godo.Size, error) {
-	p.sizesMu.Lock()
-	defer p.sizesMu.Unlock()
-
-	if p.sizes == nil {
-		sizes, err := listAll(ctx, p.do.Sizes.List)
-		if err != nil {
-			return godo.Size{}, status.Errorf(codes.Unavailable, "list sizes: %v", err)
-		}
-		p.sizes = map[string]godo.Size{}
-		for _, s := range sizes {
-			p.sizes[s.Slug] = s
-		}
-	}
-	size, ok := p.sizes[slug]
-	switch {
-	case !ok:
-		return godo.Size{}, status.Errorf(codes.NotFound, "no droplet size %q", slug)
-	case size.GPUInfo != nil:
-		return godo.Size{}, status.Errorf(codes.FailedPrecondition, "size %q is a GPU size; DigitalOcean does not list GPU Droplets by tag", slug)
-	}
-
-	return size, nil
-}
-
-func templateNode(cfg *config.Config, pool *config.Pool, size godo.Size) (*corev1.Node, error) {
+func templateNode(pool *config.Pool, size godo.Size) (*corev1.Node, error) {
 	capacity := corev1.ResourceList{
 		corev1.ResourceCPU:              *resource.NewQuantity(int64(size.Vcpus), resource.DecimalSI),
 		corev1.ResourceMemory:           *resource.NewQuantity(int64(size.Memory)<<20, resource.BinarySI),
@@ -84,7 +65,8 @@ func templateNode(cfg *config.Config, pool *config.Pool, size godo.Size) (*corev
 		corev1.LabelOSStable:           "linux",
 		corev1.LabelArchStable:         "amd64",
 		corev1.LabelInstanceTypeStable: size.Slug,
-		corev1.LabelTopologyRegion:     cfg.Region,
+		corev1.LabelTopologyRegion:     pool.Region,
+		csiRegionLabel:                 pool.Region,
 	}
 	maps.Copy(nodeLabels, pool.Labels)
 

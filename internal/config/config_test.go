@@ -55,6 +55,34 @@ func TestLoadAppliesDefaults(t *testing.T) {
 	}
 }
 
+func TestLoadGivesPoolsTheTopLevelVPCOnlyInItsRegion(t *testing.T) {
+	cfg, err := load(t, valid+`  - name: far
+    size: s-2vcpu-4gb
+    max_nodes: 2
+    region: zz2
+    vpc_name: net-zz2
+  - name: own
+    size: s-2vcpu-4gb
+    max_nodes: 2
+    vpc_name: other
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := map[string][3]string{
+		"workers": {"zz1", "vpc-1", ""},
+		"far":     {"zz2", "", "net-zz2"},
+		"own":     {"zz1", "", "other"},
+	}
+	for name, w := range want {
+		p := cfg.Pool(name)
+		if got := [3]string{p.Region, p.VPCUUID, p.VPCName}; got != w {
+			t.Errorf("pool %s region, vpc_uuid, vpc_name = %q, want %q", name, got, w)
+		}
+	}
+}
+
 func TestLoadRejectsInvalidConfig(t *testing.T) {
 	cases := map[string]struct{ old, new, want string }{
 		"unknown field":      {"region: zz1", "region: zz1\nregoin: typo", "unknown field"},
@@ -65,6 +93,10 @@ func TestLoadRejectsInvalidConfig(t *testing.T) {
 		"name too long":      {"cluster_id: c1", "cluster_id: " + strings.Repeat("c", 50), "63 characters"},
 		"bad taint effect":   {"effect: NoSchedule", "effect: Never", "taint"},
 		"missing vpc":        {"vpc_uuid: vpc-1", "", "vpc_uuid"},
+		"two top-level vpcs": {"vpc_uuid: vpc-1", "vpc_uuid: vpc-1\nvpc_name: net", "not both"},
+		"two pool vpcs":      {"max_nodes: 2", "max_nodes: 2\n    vpc_uuid: vpc-9\n    vpc_name: net", `pool "vms": set one of vpc_uuid or vpc_name`},
+		"far pool, no vpc":   {"max_nodes: 2", "max_nodes: 2\n    region: zz2", `pool "vms": set one of vpc_uuid or vpc_name`},
+		"no region at all":   {"region: zz1", "", "region is required"},
 		"core resource":      {"example.com/vm: 1", "memory: 1Gi", "extended resource"},
 		"negative reserve":   {"max_nodes: 2", "max_nodes: 2\n    reserved: {memory: -1Gi}", "negative"},
 		"over DO API limit":  {"region: zz1", "region: zz1\napi_requests_per_minute: 300", "api_requests_per_minute"},
