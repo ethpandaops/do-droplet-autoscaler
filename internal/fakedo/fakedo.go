@@ -22,6 +22,8 @@ type Server struct {
 	droplets map[int]*godo.Droplet
 	userData map[int]string
 	sizes    []godo.Size
+	images   []godo.Image
+	vpcs     []godo.VPC
 	requests []string
 	failing  map[string]bool
 	hidden   map[int]bool
@@ -45,6 +47,18 @@ func (s *Server) Add(d godo.Droplet) godo.Droplet {
 	s.droplets[d.ID] = &d
 
 	return d
+}
+
+func (s *Server) AddImage(image godo.Image) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.images = append(s.images, image)
+}
+
+func (s *Server) AddVPC(vpc godo.VPC) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.vpcs = append(s.vpcs, vpc)
 }
 
 func (s *Server) Droplets() []godo.Droplet {
@@ -101,6 +115,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	mux.HandleFunc("POST /v2/droplets", s.create)
 	mux.HandleFunc("DELETE /v2/droplets/{id}", s.delete)
 	mux.HandleFunc("GET /v2/sizes", func(w http.ResponseWriter, r *http.Request) { page(w, r, "sizes", s.sizes) })
+	mux.HandleFunc("GET /v2/images/{ref}", s.image)
+	mux.HandleFunc("GET /v2/vpcs", func(w http.ResponseWriter, r *http.Request) { page(w, r, "vpcs", s.vpcs) })
 
 	_, route := mux.Handler(r)
 	s.requests = append(s.requests, route)
@@ -150,7 +166,7 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if msg := validate(req, s.sizes); msg != "" {
+	if msg := s.validate(req); msg != "" {
 		writeError(w, http.StatusUnprocessableEntity, msg)
 		return
 	}
@@ -191,15 +207,45 @@ func (r createRequest) image() *godo.Image {
 	return image
 }
 
-func validate(req createRequest, sizes []godo.Size) string {
-	image := req.image()
+func (s *Server) findImage(ref string) *godo.Image {
+	for i := range s.images {
+		if strconv.Itoa(s.images[i].ID) == ref || s.images[i].Slug != "" && s.images[i].Slug == ref {
+			return &s.images[i]
+		}
+	}
+
+	return nil
+}
+
+func (s *Server) image(w http.ResponseWriter, r *http.Request) {
+	image := s.findImage(r.PathValue("ref"))
+	if image == nil {
+		writeError(w, http.StatusNotFound, "The resource you were accessing could not be found.")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"image": image})
+}
+
+func (s *Server) validate(req createRequest) string {
+	ref := req.image().Slug
+	if id := req.image().ID; id != 0 {
+		ref = strconv.Itoa(id)
+	}
+	image := s.findImage(ref)
+	sizeIndex := slices.IndexFunc(s.sizes, func(size godo.Size) bool { return size.Slug == req.Size })
 	switch {
 	case len(req.Names) == 0 || len(req.Names) > 10:
 		return fmt.Sprintf("names must hold 1 to 10 names, got %d", len(req.Names))
-	case req.Region == "" || image.ID == 0 && image.Slug == "":
+	case req.Region == "" || ref == "":
 		return "region and image are required"
-	case !slices.ContainsFunc(sizes, func(s godo.Size) bool { return s.Slug == req.Size }):
+	case sizeIndex < 0:
 		return fmt.Sprintf("unknown size %q", req.Size)
+	case !slices.Contains(s.sizes[sizeIndex].Regions, req.Region):
+		return fmt.Sprintf("size %q is not available in %s", req.Size, req.Region)
+	case image == nil || !slices.Contains(image.Regions, req.Region):
+		return fmt.Sprintf("image %s is not available in %s", ref, req.Region)
+	case req.VPCUUID != "" && !slices.ContainsFunc(s.vpcs, func(v godo.VPC) bool { return v.ID == req.VPCUUID && v.RegionSlug == req.Region }):
+		return fmt.Sprintf("no VPC %s in %s", req.VPCUUID, req.Region)
 	case len(req.UserData) > 64<<10:
 		return "user_data is larger than 64 KiB"
 	}

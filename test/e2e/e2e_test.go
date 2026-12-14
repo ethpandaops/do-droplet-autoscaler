@@ -49,8 +49,8 @@ const (
 )
 
 var sizes = []godo.Size{
-	{Slug: "s-2vcpu-4gb", Vcpus: 2, Memory: 4096, Disk: 80},
-	{Slug: "m-2vcpu-16gb", Vcpus: 2, Memory: 16384, Disk: 50},
+	{Slug: "s-2vcpu-4gb", Vcpus: 2, Memory: 4096, Disk: 80, Regions: []string{"zz1", "zz2"}},
+	{Slug: "m-2vcpu-16gb", Vcpus: 2, Memory: 16384, Disk: 50, Regions: []string{"zz1"}},
 }
 
 const autoscalerConfig = `
@@ -77,6 +77,16 @@ pools:
     size: s-2vcpu-4gb
     max_nodes: 1
     labels: {example.com/pool: lazy}
+  - name: near
+    size: s-2vcpu-4gb
+    max_nodes: 1
+    labels: {example.com/pool: regional}
+  - name: far
+    size: s-2vcpu-4gb
+    max_nodes: 1
+    region: zz2
+    vpc_name: e2e
+    labels: {example.com/pool: regional}
 `
 
 type env struct {
@@ -103,6 +113,9 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := &env{kube: kubernetes.NewForConfigOrDie(restConfig), do: fakedo.New(sizes...), certs: newCerts(t), joined: map[string]types.UID{}, selected: map[string]bool{}}
+	e.do.AddImage(godo.Image{ID: 4242, Regions: []string{"zz1", "zz2"}})
+	e.do.AddVPC(godo.VPC{ID: "vpc-e2e", Name: "e2e", RegionSlug: "zz1"})
+	e.do.AddVPC(godo.VPC{ID: "vpc-e2e-zz2", Name: "e2e", RegionSlug: "zz2"})
 	api := httptest.NewServer(e.do)
 	t.Cleanup(api.Close)
 
@@ -230,6 +243,25 @@ func TestEndToEnd(t *testing.T) {
 		eventually(t, 3*time.Minute, "vms to return to zero", func() bool { return len(e.pool("vms")) == 0 })
 	})
 
+	t.Run("scales up the pool in a bound volume's region", func(t *testing.T) {
+		e.bindVolume(ctx, t, "data", "zz2")
+		e.deploy(ctx, t, "regional", 1, "regional", corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}, nil, func(spec *corev1.PodSpec) {
+			spec.Volumes = []corev1.Volume{{Name: "data", PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}}}
+		})
+
+		eventually(t, 3*time.Minute, "the regional pod to run", func() bool { return e.readyReplicas(ctx, t, "regional") == 1 })
+		far := e.pool("far")
+		if len(far) != 1 || len(e.pool("near")) != 0 {
+			t.Fatalf("far droplets = %d, near droplets = %d, want 1 and 0", len(far), len(e.pool("near")))
+		}
+		if far[0].Region.Slug != "zz2" || far[0].VPCUUID != "vpc-e2e-zz2" {
+			t.Errorf("far droplet in region %s vpc %s, want zz2 and vpc-e2e-zz2", far[0].Region.Slug, far[0].VPCUUID)
+		}
+
+		e.scale(ctx, t, "regional", 0)
+		eventually(t, 3*time.Minute, "far to return to zero", func() bool { return len(e.pool("far")) == 0 })
+	})
+
 	t.Run("alerts on a droplet that never joins and keeps it", func(t *testing.T) {
 		e.deploy(ctx, t, "lazy", 1, "lazy", corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}, nil)
 
@@ -302,6 +334,9 @@ func (e *env) joinNode(ctx context.Context, t *testing.T, d godo.Droplet, pool c
 	}
 	maps.Copy(capacity, pool.ExtendedResources)
 	labels := map[string]string{corev1.LabelHostname: d.Name, "type": "kwok"}
+	if pool.Region != "" {
+		labels[corev1.LabelTopologyRegion], labels["region"] = pool.Region, pool.Region
+	}
 	maps.Copy(labels, pool.Labels)
 	node := &corev1.Node{
 		Name: d.Name, Labels: labels, Annotations: map[string]string{"kwok.x-k8s.io/node": "fake"},
@@ -330,7 +365,7 @@ func (e *env) exists(id int) bool {
 	return slices.ContainsFunc(e.do.Droplets(), func(d godo.Droplet) bool { return d.ID == id })
 }
 
-func (e *env) deploy(ctx context.Context, t *testing.T, name string, replicas int32, pool string, requests corev1.ResourceList, tolerations []corev1.Toleration) {
+func (e *env) deploy(ctx context.Context, t *testing.T, name string, replicas int32, pool string, requests corev1.ResourceList, tolerations []corev1.Toleration, edits ...func(*corev1.PodSpec)) {
 	t.Helper()
 	labels := map[string]string{"app": name}
 	deployment := &appsv1.Deployment{
@@ -349,9 +384,48 @@ func (e *env) deploy(ctx context.Context, t *testing.T, name string, replicas in
 			},
 		},
 	}
+	for _, edit := range edits {
+		edit(&deployment.Spec.Template.Spec)
+	}
 	if _, err := e.kube.AppsV1().Deployments("default").Create(ctx, deployment, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func (e *env) bindVolume(ctx context.Context, t *testing.T, name, region string) {
+	t.Helper()
+	size := corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}
+	volume := &corev1.PersistentVolume{
+		Name: name,
+		Spec: corev1.PersistentVolumeSpec{
+			Capacity:               size,
+			AccessModes:            []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{Driver: "dobs.csi.digitalocean.com", VolumeHandle: name}},
+			ClaimRef:               &corev1.ObjectReference{Namespace: "default", Name: name},
+			NodeAffinity: &corev1.VolumeNodeAffinity{Required: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+				MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "region", Operator: corev1.NodeSelectorOpIn, Values: []string{region}}},
+			}}}},
+		},
+	}
+	claim := &corev1.PersistentVolumeClaim{
+		Name: name, Namespace: "default",
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			Resources:        corev1.VolumeResourceRequirements{Requests: size},
+			StorageClassName: new(""),
+			VolumeName:       name,
+		},
+	}
+	if _, err := e.kube.CoreV1().PersistentVolumes().Create(ctx, volume, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.kube.CoreV1().PersistentVolumeClaims("default").Create(ctx, claim, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, time.Minute, "the claim to bind", func() bool {
+		c, err := e.kube.CoreV1().PersistentVolumeClaims("default").Get(ctx, name, metav1.GetOptions{})
+		return err == nil && c.Status.Phase == corev1.ClaimBound
+	})
 }
 
 func limitsFor(requests corev1.ResourceList) corev1.ResourceList {

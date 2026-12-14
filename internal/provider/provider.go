@@ -51,8 +51,10 @@ type Provider struct {
 
 	mutate sync.Mutex
 
-	sizesMu sync.Mutex
-	sizes   map[string]godo.Size
+	lookupMu sync.Mutex
+	sizes    map[string]godo.Size
+	images   map[string]bool
+	vpcs     map[string]string
 
 	mu        sync.Mutex
 	refreshed time.Time
@@ -84,6 +86,8 @@ func New(cfg *config.Config, do *godo.Client, kube kubernetes.Interface, nodes c
 		metrics:  newMetrics(reg),
 		log:      log,
 		now:      time.Now,
+		images:   map[string]bool{},
+		vpcs:     map[string]string{},
 		droplets: map[int]godo.Droplet{},
 		deleting: map[int]string{},
 	}, nil
@@ -377,7 +381,14 @@ func (p *Provider) NodeGroupIncreaseSize(ctx context.Context, req *protos.NodeGr
 	if delta <= 0 {
 		return nil, status.Errorf(codes.InvalidArgument, "delta must be positive, got %d", delta)
 	}
-	if _, err := p.size(ctx, pool.Size); err != nil {
+	if _, err := p.size(ctx, pool); err != nil {
+		return nil, err
+	}
+	if err := p.checkImage(ctx, pool); err != nil {
+		return nil, err
+	}
+	vpc, err := p.vpcUUID(ctx, pool)
+	if err != nil {
 		return nil, err
 	}
 
@@ -388,7 +399,7 @@ func (p *Provider) NodeGroupIncreaseSize(ctx context.Context, req *protos.NodeGr
 	}
 
 	var userData strings.Builder
-	data := map[string]any{"ClusterID": p.cfg.ClusterID, "Region": p.cfg.Region, "Pool": pool}
+	data := map[string]any{"ClusterID": p.cfg.ClusterID, "Region": pool.Region, "Pool": pool}
 	if err := p.userData.Execute(&userData, data); err != nil {
 		return nil, status.Errorf(codes.Internal, "render user_data: %v", err)
 	}
@@ -422,11 +433,11 @@ func (p *Provider) NodeGroupIncreaseSize(ctx context.Context, req *protos.NodeGr
 	}
 
 	request := godo.DropletMultiCreateRequest{
-		Region:   p.cfg.Region,
+		Region:   pool.Region,
 		Size:     pool.Size,
 		Image:    godo.DropletCreateImage{Slug: pool.Image},
 		Tags:     slices.Concat([]string{p.ownerTag(), PoolTagPrefix + pool.Name}, p.cfg.Tags, pool.Tags),
-		VPCUUID:  p.cfg.VPCUUID,
+		VPCUUID:  vpc,
 		UserData: userData.String(),
 	}
 	if id, err := strconv.Atoi(pool.Image); err == nil {

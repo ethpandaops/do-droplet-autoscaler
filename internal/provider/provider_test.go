@@ -61,9 +61,9 @@ func testConfig() *config.Config {
 		RefreshInterval:      metav1.Duration{Duration: 30 * time.Second},
 		APIRequestsPerMinute: 120,
 		Pools: []config.Pool{
-			{Name: "workers", Size: "s-2vcpu-4gb", MaxNodes: 12, Image: "12345", Labels: map[string]string{"example.com/pool": "workers"}},
-			{Name: "big", Size: "m-2vcpu-16gb", MaxNodes: 3, Image: "custom-slug"},
-			{Name: "gpu", Size: "gpu-1x", MaxNodes: 1, Image: "12345"},
+			{Name: "workers", Size: "s-2vcpu-4gb", MaxNodes: 12, Region: "zz1", VPCUUID: "vpc-1", Image: "12345", Labels: map[string]string{"example.com/pool": "workers"}},
+			{Name: "big", Size: "m-2vcpu-16gb", MaxNodes: 3, Region: "zz1", VPCUUID: "vpc-1", Image: "custom-slug"},
+			{Name: "gpu", Size: "gpu-1x", MaxNodes: 1, Region: "zz1", VPCUUID: "vpc-1", Image: "12345"},
 		},
 	}
 }
@@ -71,10 +71,14 @@ func testConfig() *config.Config {
 func newHarness(t *testing.T, cfg *config.Config) *harness {
 	t.Helper()
 	do := fakedo.New(
-		godo.Size{Slug: "s-2vcpu-4gb", Vcpus: 2, Memory: 4096, Disk: 80},
-		godo.Size{Slug: "m-2vcpu-16gb", Vcpus: 2, Memory: 16384, Disk: 50},
-		godo.Size{Slug: "gpu-1x", Vcpus: 8, Memory: 65536, Disk: 200, GPUInfo: &godo.GPUInfo{Count: 1}},
+		godo.Size{Slug: "s-2vcpu-4gb", Vcpus: 2, Memory: 4096, Disk: 80, Regions: []string{"zz1", "zz2"}},
+		godo.Size{Slug: "m-2vcpu-16gb", Vcpus: 2, Memory: 16384, Disk: 50, Regions: []string{"zz1"}},
+		godo.Size{Slug: "gpu-1x", Vcpus: 8, Memory: 65536, Disk: 200, GPUInfo: &godo.GPUInfo{Count: 1}, Regions: []string{"zz1"}},
 	)
+	do.AddImage(godo.Image{ID: 12345, Regions: []string{"zz1", "zz2"}})
+	do.AddImage(godo.Image{ID: 777, Slug: "custom-slug", Regions: []string{"zz1"}})
+	do.AddVPC(godo.VPC{ID: "vpc-1", Name: "net", RegionSlug: "zz1"})
+	do.AddVPC(godo.VPC{ID: "vpc-2", Name: "net", RegionSlug: "zz2"})
 	server := httptest.NewServer(do)
 	t.Cleanup(server.Close)
 
@@ -502,4 +506,70 @@ func TestTemplateNodeForScaleFromZero(t *testing.T) {
 
 func countOf(requests []string, route string) int {
 	return len(slices.DeleteFunc(slices.Clone(requests), func(r string) bool { return r != route }))
+}
+
+func TestPoolsInOtherRegionsUseTheirOwnRegionAndVPC(t *testing.T) {
+	cfg := testConfig()
+	cfg.Pools = append(cfg.Pools,
+		config.Pool{Name: "far", Size: "s-2vcpu-4gb", MaxNodes: 4, Region: "zz2", VPCName: "net", Image: "12345", Labels: map[string]string{"example.com/pool": "far"}},
+		config.Pool{Name: "far-size", Size: "m-2vcpu-16gb", MaxNodes: 1, Region: "zz2", VPCName: "net", Image: "12345"},
+		config.Pool{Name: "far-image", Size: "s-2vcpu-4gb", MaxNodes: 1, Region: "zz2", VPCName: "net", Image: "custom-slug"},
+		config.Pool{Name: "far-novpc", Size: "s-2vcpu-4gb", MaxNodes: 1, Region: "zz2", VPCName: "missing", Image: "12345"},
+		config.Pool{Name: "far-twovpcs", Size: "s-2vcpu-4gb", MaxNodes: 1, Region: "zz2", VPCName: "twin", Image: "12345"},
+	)
+	h := newHarness(t, cfg)
+	h.do.AddVPC(godo.VPC{ID: "vpc-3", Name: "twin", RegionSlug: "zz2"})
+	h.do.AddVPC(godo.VPC{ID: "vpc-4", Name: "twin", RegionSlug: "zz2"})
+
+	created := append(h.scaleUp(t, "far", 1), h.scaleUp(t, "far", 1)...)
+	for _, d := range created {
+		if d.Region.Slug != "zz2" || d.VPCUUID != "vpc-2" {
+			t.Errorf("droplet %s created in region %s vpc %s, want zz2 and vpc-2, the zz2 VPC named net", d.Name, d.Region.Slug, d.VPCUUID)
+		}
+		if got, want := h.do.UserData(d.ID), `{"pool":"far","labels":{"example.com/pool":"far"},"region":"zz2"}`; got != want {
+			t.Errorf("user data = %s, want %s", got, want)
+		}
+	}
+	if n := countOf(h.do.Requests(), "GET /v2/vpcs"); n != 1 {
+		t.Fatalf("VPC list requests = %d, want 1 cached lookup", n)
+	}
+
+	res, err := h.p.NodeGroupTemplateNodeInfo(context.Background(), &protos.NodeGroupTemplateNodeInfoRequest{Id: "far"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var node corev1.Node
+	if err := node.Unmarshal(res.GetNodeBytes()); err != nil {
+		t.Fatal(err)
+	}
+	if node.Labels[corev1.LabelTopologyRegion] != "zz2" || node.Labels["region"] != "zz2" {
+		t.Errorf("template labels = %v, want both region labels zz2", node.Labels)
+	}
+
+	refusals := map[string]struct {
+		code     codes.Code
+		contains string
+		template bool
+	}{
+		"far-size":    {codes.FailedPrecondition, "not offered in zz2", true},
+		"far-image":   {codes.FailedPrecondition, "not available in zz2", true},
+		"far-novpc":   {codes.NotFound, `no VPC named "missing" in zz2`, false},
+		"far-twovpcs": {codes.FailedPrecondition, `2 VPCs named "twin" in zz2`, false},
+	}
+	for pool, want := range refusals {
+		_, err := h.p.NodeGroupIncreaseSize(context.Background(), &protos.NodeGroupIncreaseSizeRequest{Id: pool, Delta: 1})
+		wantCode(t, err, want.code, want.contains)
+		if want.template {
+			_, err := h.p.NodeGroupTemplateNodeInfo(context.Background(), &protos.NodeGroupTemplateNodeInfoRequest{Id: pool})
+			wantCode(t, err, want.code, want.contains)
+		}
+	}
+	for name, e := range h.ledger(t) {
+		if e.Pool != "far" {
+			t.Errorf("record holds %s for pool %s, which was refused", name, e.Pool)
+		}
+	}
+	if n := len(h.do.Droplets()); n != 2 {
+		t.Fatalf("%d droplets exist, want only the 2 in pool far", n)
+	}
 }
