@@ -244,8 +244,12 @@ func TestScaleUpRefusesWithoutFreshStateOrRecord(t *testing.T) {
 
 	h.clock = h.clock.Add(2 * time.Minute)
 	wantCode(t, increase(), codes.Unavailable, "stale")
+	wantCode(t, h.p.Ready(), codes.Unavailable, "stale")
 
 	h.refresh(t)
+	if err := h.p.Ready(); err != nil {
+		t.Fatalf("Ready after a refresh = %v, want nil", err)
+	}
 	h.kube.PrependReactor("*", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("apiserver unavailable")
 	})
