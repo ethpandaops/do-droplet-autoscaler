@@ -60,7 +60,7 @@ To run it in a cluster:
 | --- | --- | --- |
 | `--config` | `config.yaml` | Configuration file |
 | `--listen` | `:8086` | gRPC address cluster-autoscaler connects to |
-| `--metrics-listen` | `:9090` | Prometheus metrics address |
+| `--metrics-listen` | `:9090` | Address of `/metrics` and of `/readyz`, which answers 503 while the Droplet list is stale |
 | `--tls-cert`, `--tls-key` | | Server certificate and key, read again on every connection |
 | `--tls-ca` | | CA that client certificates must chain to; mTLS is always on |
 | `--kubeconfig` | in-cluster | Kubernetes credentials |

@@ -268,7 +268,7 @@ func (p *Provider) pool(id string) (*config.Pool, error) {
 	return nil, status.Errorf(codes.NotFound, "no pool %q", id)
 }
 
-func (p *Provider) fresh() error {
+func (p *Provider) Ready() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.now().Sub(p.refreshed) > 3*p.cfg.RefreshInterval.Duration {
@@ -394,7 +394,7 @@ func (p *Provider) NodeGroupIncreaseSize(ctx context.Context, req *protos.NodeGr
 
 	p.mutate.Lock()
 	defer p.mutate.Unlock()
-	if err := p.fresh(); err != nil {
+	if err := p.Ready(); err != nil {
 		return nil, err
 	}
 
@@ -487,7 +487,7 @@ func (p *Provider) NodeGroupDeleteNodes(ctx context.Context, req *protos.NodeGro
 
 	p.mutate.Lock()
 	defer p.mutate.Unlock()
-	if err := p.fresh(); err != nil {
+	if err := p.Ready(); err != nil {
 		return nil, err
 	}
 
@@ -580,7 +580,7 @@ func (p *Provider) refuse(pool, reason, what string) error {
 }
 
 func (p *Provider) Refresh(context.Context, *protos.RefreshRequest) (*protos.RefreshResponse, error) {
-	if err := p.fresh(); err != nil {
+	if err := p.Ready(); err != nil {
 		return nil, err
 	}
 
